@@ -13,3 +13,4 @@
 ### Warning: Not enough good values for mag_input: " + smag + " inside the matching radius, so I skip it. ###
 ### Warning: Found duplicates in primary catalog (based on RA and DEC). Now dropped. ###
 ### Warning: Found duplicates in secondary catalog (based on RA and DEC). Now dropped. ###
+or
