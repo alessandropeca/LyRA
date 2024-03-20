@@ -1,15 +1,15 @@
-# Python Likelihood Ratio for AGN-DB (LYRA)
-LYRA is a bayesian matching algorithm to find counterparts between astronomical catalogs. 
+# Likelihood Ratio Algorithm written in Python (LyRA)
+LyRA is a bayesian matching algorithm to find counterparts between astronomical catalogs. 
 
-LYRA's main features are:
+LyRA's main features are:
 - match both overlapping and non-overlapping catalogs;
 - match catalogs with different positional errors and angular resulotions;
 - positional match based on bayesian statistics (which can be turned on and off)
 - possibility of applying magnitude priors based on a likelihood ratio technique (e.g., Sutherland and Saunders 1992; Ciliegi et al. 2003; Brusa et al. 2007; Luo et al. 2010; LaMassa et al. 2016)
 
-LYRA is the generalization and evolution of LYR (Nanni et. al 2020; Peca et al. 2021).
+LyRA is the generalization and evolution of LYR (Nanni et. al 2020; Peca et al. 2021).
 
-If you use LYRA please cite Peca et al. (in prep.).
+If you use LyRA please cite Peca et al. (in prep.).
 
 ## Installation
 LYR is written in Python 3.x. No installation required.
