@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # LyRA v2.1 - Comprehensive Bayesian Multi-Catalog Astronomical Source Matching
 
 LyRA (Likelihood Ratio for Astronomical catalogs) is a complete Bayesian framework for matching sources across multiple astronomical catalogs, optimized for multi-wavelength counterpart identification in crowded fields. The system uses contamination-aware priors based on Poisson field statistics combined with rigorous positional and photometric evidence evaluation.
