@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+.eggs/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Results and data (too large for git)
+results/
+results_test/
+S82XL_matching_cats/
+test_catalogs/
+
+# Data files
+*.parquet
+*.csv
+
+# Claude Code (local AI assistant config)
+.claude/
+claude.md
+CLAUDE.md
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Backup files
+*.backup
+*.bak

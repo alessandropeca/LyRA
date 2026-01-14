@@ -1,0 +1,122 @@
+# LyRA v2.1 Configuration
+# ======================
+
+# Input catalogs
+catalog_files:
+  - S82XL_matching_cats/cut_catalogs/S82-XL_FINAL_XRAY_cut_cut_cut.parquet
+  - S82XL_matching_cats/cut_catalogs/VHS_McMahon+20_2_cut_cut_cut.parquet
+  - S82XL_matching_cats/cut_catalogs/spiesall_timlin+16_cut_cut_cut.parquet
+
+# Position errors per catalog (arcseconds or column names)
+position_errors:
+  - POS_ERR    # X-ray: use column
+  - 0.1        # VHS: fixed value
+  - 0.5        # SPIES: fixed value
+
+# Coordinate column names per catalog
+ra_columns: [RA, RAJ2000, ra]
+dec_columns: [DEC, DEJ2000, dec]
+
+# Angular resolutions (arcseconds) - used for search radius calculation
+angular_resolutions: [15, 1, 2]  # X-ray: 15", VHS: 1", SPIES: 2"
+
+# Magnitude/flux columns used in B_phot calculation (per catalog)
+magnitude_columns:
+  - [FFlux]                               # X-ray: flux column
+  - [Yap4, Jap4, Hap4, Ksap4]           # VHS: Y, J, H, Ks aperture magnitudes
+  - [mag_auto_ch1, mag_auto_ch2]         # SPIES: Spitzer channel 1 & 2 magnitudes
+
+# ========== OUTPUT COLUMNS (FOR 100+ CATALOG SCALABILITY) ==========
+
+# ALL columns to include in final output (superset of magnitude_columns)
+# Same-name columns across catalogs will be merged into JSON arrays
+output_columns:
+  - [FFlux]                               # X-ray columns to carry through
+  - [Yap4, Jap4, Hap4, Ksap4]           # VHS columns to carry through
+  - [mag_auto_ch1, mag_auto_ch2]         # SPIES columns to carry through
+
+# Error columns for weighted averaging (matched 1-to-1 with output_columns)
+# Use empty list [] if no errors available for that catalog
+output_column_errors:
+  - []                                    # X-ray: no flux errors available
+  - []                                    # VHS: no magnitude errors available
+  - []                                    # SPIES: no magnitude errors available
+
+# Fallback weighting scheme when errors unavailable
+# Options: "equal", "position_error", "catalog_weights"
+averaging_fallback: "equal"
+
+# Per-catalog trust weights (0-1 scale), used if averaging_fallback: "catalog_weights"
+# 1.0 = full trust, 0.0 = exclude from average
+catalog_averaging_weights: [0.5, 1.0, 0.75]
+
+# ========== MATCHING THRESHOLDS ==========
+
+# Posterior probability threshold (recommended for crowded fields)
+posterior_probability_threshold: !!float 1e-50     
+
+# Legacy Bayes factor threshold (used for early exit optimization)
+min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crowded field priors
+
+# ========== MATCHING PARAMETERS ==========
+
+# Bayesian matching method
+matching_method: "pineau2017"              # Options: "pineau2017" (DEFAULT), "budavari2008"
+                                           # - pineau2017: Better for n-way matches, mixed precisions
+                                           # - budavari2008: Original pairwise approach
+
+search_radius_multiplier: 3.0              # For hypotheses (k-sigma)
+search_radius_sigma_multiplier: 3.0        # Margin for multi-source (k-sigma)
+min_search_radius: 1.0                     # Minimum search radius (arcsec)
+
+spatial_group_extent_multiplier: 2.5       # Max group extent = 2.5 × search radius
+random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)
+
+# ========== PROCESSING PARAMETERS ==========
+
+n_cpus: 4                                  # Number of CPU cores
+healpix_nside: 512                         # HEALPix resolution
+
+# Output settings
+output_dir: results/
+save_diagnostics: true
+save_plots: true
+export_csv: true                           # Export CSV copies alongside Parquet files
+
+# ========== HYPOTHESIS GENERATION ==========
+
+# Threshold for strategy selection
+hypothesis_exhaustive_threshold: 20        # Switch to K-NN for groups >20 sources
+
+# Position-based pruning parameters
+hypothesis_quality_percentile: 50          # Keep top 50% quality hypotheses
+knn_k: 10                                  # K-nearest neighbors
+
+# Performance optimization
+separation_matrix_threshold: 500           # Pre-compute matrix for groups <500 sources
+
+# Safety limits
+max_hypotheses_per_group: 100000           # Maximum hypotheses per spatial group
+
+# ========== SMART CATALOG SELECTION (100+ CATALOGS) ==========
+
+# Threshold: activate smart selection when n_catalogs > this value
+# For <=6 catalogs: use current exhaustive approach (no overhead)
+# For >6 catalogs: use smart selection with hierarchical matching
+smart_catalog_selection_threshold: 6
+
+# Maximum catalogs per hypothesis
+# Hierarchical matching will stop adding catalogs when this is reached
+max_n_way_match: 10
+
+# Adaptive k based on anchor position error
+knn_k_hypothesis_min: 4                    # K for precise sources (sigma <= 2")
+knn_k_hypothesis_max: 6                    # K for imprecise sources (sigma > 2")
+adaptive_k_sigma_threshold: 2.0            # Boundary in arcseconds
+
+# Hierarchical matching: minimum B_pos improvement to add a catalog
+# 1.1 = 10% improvement required, 1.0 = always add if B_pos > 0
+min_B_pos_improvement: 1.1
+
+# Reproducibility
+random_seed: 42
