@@ -60,10 +60,8 @@ min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crow
 
 # ========== MATCHING PARAMETERS ==========
 
-# Bayesian matching method
-matching_method: "pineau2017"              # Options: "pineau2017" (DEFAULT), "budavari2008"
-                                           # - pineau2017: Better for n-way matches, mixed precisions
-                                           # - budavari2008: Original pairwise approach
+# Position likelihood uses Pineau et al. (2017) method
+# References: Pineau et al. 2017, A&A, 597, A89
 
 search_radius_multiplier: 3.0              # For hypotheses (k-sigma)
 search_radius_sigma_multiplier: 3.0        # Margin for multi-source (k-sigma)

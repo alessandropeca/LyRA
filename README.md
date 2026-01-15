@@ -70,7 +70,6 @@ python lyra_main.py config.yaml
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `probability_threshold` | Minimum posterior for accepted matches | 0.1 |
-| `matching_method` | `"pineau2017"` or `"budavari2008"` | `"pineau2017"` |
 | `healpix_nside` | HEALPix resolution (higher = finer) | 512 |
 | `n_cpus` | Number of parallel workers | 4 |
 
@@ -78,10 +77,10 @@ See `config.yaml` for a complete example with all parameters.
 
 ## Scientific Background
 
-LyRA implements the Bayesian cross-matching frameworks from:
+LyRA implements a Bayesian cross-matching framework combining:
 
-- **Pineau et al. (2017)**, A&A, 597, A89 - Joint position likelihood for n-way matches
-- **Budavari & Szalay (2008)**, ApJ, 679, 301 - Original Bayesian framework
+- **Pineau et al. (2017)**, A&A, 597, A89 - Position likelihood calculation (chi-squared from weighted mean)
+- **Budavari & Szalay (2008)**, ApJ, 679, 301 - Bayesian framework and 2^(n-1) normalization
 - **Sutherland & Saunders (1992)**, MNRAS, 259, 413 - Likelihood ratio methodology
 
 The matching probability for each hypothesis is:

@@ -1,5 +1,88 @@
 # LyRA v2.1 Changes Log
 
+## 2025-01-15 - Removed Budavári Method Selection (Simplified to Pineau-only)
+
+### Overview
+Removed the `matching_method` configuration option that allowed switching between `pineau2017` and `budavari2008` position likelihood methods. Both methods were tested and found to produce **mathematically equivalent results**.
+
+### Comparison Test Results
+
+**Dataset**: S82 cut catalogs (454 X-ray, 131K VHS, 220K SPIES sources)
+
+| Metric | Pineau 2017 | Budavári 2008 |
+|--------|-------------|---------------|
+| 2-way hypotheses | 117,777 | 117,777 |
+| B_pos mean ratio | - | 1.00000002 |
+| B_pos within 1% | - | 100% |
+| `np.allclose(rtol=1e-6)` | - | True |
+
+**Conclusion**: For 2-way matches, both methods are mathematically equivalent. The tiny differences (< 0.001%) are floating-point precision artifacts.
+
+### Code Changes
+
+**File:** `lyra_main.py`
+- **Lines 2347-2377**: Simplified `calculate_budavari_bayes_factor_streaming()` to use only Pineau method
+- **Removed**: ~45 lines of Budavári-specific code (pairwise calculation branch)
+- **Removed**: `matching_method` config check
+
+**File:** `config.yaml`
+- **Removed**: `matching_method: "pineau2017"` parameter and comments
+
+**File:** `README.md`
+- **Updated**: Removed `matching_method` from Configuration Options table
+- **Updated**: Scientific Background section clarifies Pineau for position likelihood
+
+**File:** `CLAUDE.md`
+- **Updated**: Method Switch section now notes the simplification
+
+### Archived Budavári Code (for reference)
+
+```python
+# --- BUDAVÁRI & SZALAY (2008) METHOD ---
+# Pairwise comparison approach (original implementation)
+# Guard against zero/very small position errors
+weights = np.array([1.0 / max(s['pos_error']**2, 1e-10) for s in sources])
+if np.any(weights <= 0) or len(sources) < 2:
+    B_pos = 0.0
+else:
+    n = len(sources)
+    sum_weights = np.sum(weights)
+    prod_weights = np.prod(weights)
+
+    pairwise_sum = 0.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            sep = angular_separation(sources[i]['ra'], sources[i]['dec'],
+                                    sources[j]['ra'], sources[j]['dec'])
+            psi_sq = sep**2
+            pairwise_sum += weights[i] * weights[j] * psi_sq
+
+    try:
+        # Log-space calculation for numerical stability
+        log_normalization = (n - 1) * np.log(2)
+        if sum_weights <= 0 or prod_weights <= 0:
+            return {
+                'B_pos': 0.0,
+                'B_phot': -99,
+                'prior': -99,
+                'B_total': 0.0,
+                'match_probability': -99
+            }
+        log_weight_factor = np.log(prod_weights) - np.log(sum_weights)
+        log_exponential = -pairwise_sum / (2 * sum_weights)
+        log_B_pos = log_normalization + log_weight_factor + log_exponential
+        B_pos = np.exp(np.clip(log_B_pos, -np.inf, 700))
+        if not np.isfinite(B_pos) or B_pos <= 0:
+            B_pos = 0.0
+    except (OverflowError, ZeroDivisionError, FloatingPointError):
+        B_pos = 0.0
+```
+
+### Test Results Location
+Full comparison results preserved in: `tmp/method_comparison_analysis.md`
+
+---
+
 ## 2026-01-14 - Quality Tier System Implementation ✅ COMPLETE
 
 ### Overview

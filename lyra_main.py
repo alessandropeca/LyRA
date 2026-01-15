@@ -2352,11 +2352,11 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     """
     Calculate Bayes factor with streaming distance calculation - no matrix storage.
 
-    Supports two methods:
-    - 'budavari2008': Original Budavári & Szalay (2008) pairwise approach
-    - 'pineau2017': Pineau et al. (2017) joint likelihood approach (DEFAULT)
+    Uses Pineau et al. (2017) joint likelihood approach for position likelihood.
 
-    Method selected via config['matching_method']
+    References:
+        - Pineau et al. 2017, A&A, 597, A89 (position likelihood)
+        - Budavári & Szalay 2008, ApJ, 679, 301 (Bayesian framework, 2^(n-1) normalization)
     """
 
     if len(sources) < 2:
@@ -2369,60 +2369,12 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
 
     min_threshold = config.get('min_bayes_factor_threshold', 1e-6)
 
-    # Get matching method from config (default to Pineau 2017)
-    matching_method = config.get('matching_method', 'pineau2017')
-
     # ===================================================================
-    # 1. POSITION LIKELIHOOD CALCULATION (method-dependent)
+    # 1. POSITION LIKELIHOOD CALCULATION (Pineau et al. 2017)
     # ===================================================================
-
-    if matching_method == 'pineau2017':
-        # --- PINEAU ET AL. (2017) METHOD ---
-        # Estimate true position, measure chi-squared from weighted mean
-        # Better for n-way matches with mixed precisions
-        B_pos = calculate_pineau_position_likelihood(sources, config)
-
-    elif matching_method == 'budavari2008':
-        # --- BUDAVÁRI & SZALAY (2008) METHOD ---
-        # Pairwise comparison approach (original implementation)
-        # Guard against zero/very small position errors
-        weights = np.array([1.0 / max(s['pos_error']**2, 1e-10) for s in sources])
-        if np.any(weights <= 0) or len(sources) < 2:
-            B_pos = 0.0
-        else:
-            n = len(sources)
-            sum_weights = np.sum(weights)
-            prod_weights = np.prod(weights)
-
-            pairwise_sum = 0.0
-            for i in range(n):
-                for j in range(i + 1, n):
-                    sep = angular_separation(sources[i]['ra'], sources[i]['dec'],
-                                            sources[j]['ra'], sources[j]['dec'])
-                    psi_sq = sep**2
-                    pairwise_sum += weights[i] * weights[j] * psi_sq
-
-            try:
-                # Log-space calculation for numerical stability
-                log_normalization = (n - 1) * np.log(2)
-                if sum_weights <= 0 or prod_weights <= 0:
-                    return {
-                        'B_pos': 0.0,
-                        'B_phot': -99,
-                        'prior': -99,
-                        'B_total': 0.0,
-                        'match_probability': -99
-                    }
-                log_weight_factor = np.log(prod_weights) - np.log(sum_weights)
-                log_exponential = -pairwise_sum / (2 * sum_weights)
-                log_B_pos = log_normalization + log_weight_factor + log_exponential
-                B_pos = np.exp(np.clip(log_B_pos, -np.inf, 700))
-                if not np.isfinite(B_pos) or B_pos <= 0:
-                    B_pos = 0.0
-            except (OverflowError, ZeroDivisionError, FloatingPointError):
-                B_pos = 0.0
-    else:
-        raise ValueError(f"Unknown matching_method: {matching_method}. Use 'budavari2008' or 'pineau2017'.")
+    # Estimates true position as weighted mean, measures chi-squared from it
+    # Better for n-way matches with mixed precisions
+    B_pos = calculate_pineau_position_likelihood(sources, config)
 
 
     if B_pos < min_threshold:  # Early exit for bad positional matches
