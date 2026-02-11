@@ -17,7 +17,7 @@ LyRA performs probabilistic source association across multiple astronomical cata
 ## Installation
 
 ```bash
-pip install numpy pandas astropy astropy-healpix pyyaml scipy tqdm scikit-learn
+pip install numpy pandas astropy astropy-healpix pyyaml scipy tqdm matplotlib
 ```
 
 ## Quick Start
@@ -35,7 +35,7 @@ dec_columns: [DEC, dec, DEJ2000]
 position_errors: [1.0, 0.1, 0.5]  # arcseconds (or column names)
 
 angular_resolutions: [15, 1, 2]   # arcseconds
-probability_threshold: 0.1
+posterior_probability_threshold: 0.1
 
 n_cpus: 4
 ```
@@ -69,7 +69,7 @@ python lyra_main.py config.yaml
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `probability_threshold` | Minimum posterior for accepted matches | 0.1 |
+| `posterior_probability_threshold` | Minimum posterior for accepted matches | 0.1 |
 | `healpix_nside` | HEALPix resolution (higher = finer) | 512 |
 | `n_cpus` | Number of parallel workers | 4 |
 

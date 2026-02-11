@@ -64,8 +64,6 @@ min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crow
 # References: Pineau et al. 2017, A&A, 597, A89
 
 search_radius_multiplier: 3.0              # For hypotheses (k-sigma)
-search_radius_sigma_multiplier: 3.0        # Margin for multi-source (k-sigma)
-min_search_radius: 1.0                     # Minimum search radius (arcsec)
 
 spatial_group_extent_multiplier: 2.5       # Max group extent = 2.5 × search radius
 random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)

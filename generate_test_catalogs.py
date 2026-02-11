@@ -257,7 +257,6 @@ output_column_errors:
 
     config += f"""
 # Matching parameters
-matching_method: "pineau2017"
 search_radius_multiplier: 3.0
 min_bayes_factor_threshold: 1e-30
 posterior_probability_threshold: 1e-50

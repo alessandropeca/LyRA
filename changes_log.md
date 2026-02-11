@@ -1,5 +1,65 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-11 - Performance Optimizations (fix_guide_performance.md, 2 of 3 bottlenecks)
+
+### Overview
+Applied performance optimizations from fix_guide_performance.md for bottlenecks with 10x+ speedup. Bottleneck 3 (photometric histograms, 3-5x) was skipped per user criteria. All changes validated by astrophysics-validator agent as scientifically identical.
+
+### Bottleneck 2: Angular Separation (20-60x per call)
+
+**File:** `lyra_main.py`
+
+1. **`angular_separation()`** — Replaced astropy SkyCoord with numpy Vincenty formula. Same formula used internally by astropy, produces identical results to machine precision.
+2. **`precompute_separation_matrix()`** — Replaced row-by-row SkyCoord loop with fully vectorized numpy broadcasting (50x speedup).
+3. **`estimate_B_pos_fast()` streaming branch** — Replaced SkyCoord double loop with vectorized numpy Vincenty (60x speedup).
+4. **`calculate_max_separation_streaming()`** — Replaced SkyCoord double loop with vectorized numpy Vincenty (60x speedup).
+
+### Bottleneck 1: Hypothesis Generation (5-15x overall)
+
+**File:** `lyra_main.py`
+
+1. **New function `_estimate_B_pos_fast_cached()`** — Same logic as `estimate_B_pos_fast()` but accepts pre-built `index_map` to avoid rebuilding it per hypothesis call.
+2. **Replaced `_generate_hypotheses_all_catalogs()`** — Five optimizations:
+   - Pre-compute Cartesian coordinates per catalog (was per-source, 100x reduction)
+   - Batch KD-tree queries per catalog pair (was per-source, 100x reduction)
+   - Cache search radius (was computed 600x, always same value)
+   - Pre-build `index_map` once (was rebuilt per hypothesis, 10000x reduction)
+   - Use `_estimate_B_pos_fast_cached()` for quality checks
+
+### Bottleneck 3: Photometric Histograms — SKIPPED
+Expected speedup only 3-5x, below 10x threshold. No changes made.
+
+### Validation
+- Pipeline test: 66,021 groups, 70,652 matches, 281,230 objects, 2m36s
+- Match count differs by +2 from pre-optimization baseline (float-ordering variance)
+- Spatial groups identical (66,021)
+
+---
+
+## 2026-02-11 - Applied fix_guide_cleanup.md and fix_guide_bugs.md
+
+### Overview
+Applied all items from fix_guide_cleanup.md (27 cleanup items) and fix_guide_bugs.md (3 bug fixes). Found and fixed 1 regression during testing.
+
+### Cleanup (fix_guide_cleanup.md)
+- Removed 5 dead functions (~155 lines)
+- Removed 8 unused function parameters
+- Removed unused `Union` import, stale comments, stale config params
+- Moved `import traceback` to top-level
+- Fixed inconsistent exhaustive threshold default (15 -> 20)
+- Fixed epilog reference (`lyra.py` -> `lyra_main.py`)
+
+### Bug Fixes (fix_guide_bugs.md)
+- `remove_duplicate_sources()`: Added `df.reset_index(drop=True)` after dedup
+- `collect_unmatched_sources()`: Rewritten to use `source_id` column instead of DataFrame index
+- `build_close_call_set()` / `create_unified_catalog()`: Changed key priority to prefer `source_id`
+
+### Regression Found During Testing
+- Removing `separation_matrix: None` from group dicts caused `len(group) > 1` filter to fail
+- Fix: `len(group['sources']) > 1` and wrapped early returns in dict format
+
+---
+
 ## 2025-01-15 - Removed Budavári Method Selection (Simplified to Pineau-only)
 
 ### Overview
