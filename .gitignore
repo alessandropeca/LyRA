@@ -16,7 +16,8 @@ results/
 results_test/
 S82XL_matching_cats/
 test_catalogs/
-tmp/
+nway_test/
+cache/
 
 # Data files
 *.parquet
