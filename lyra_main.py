@@ -745,15 +745,14 @@ def form_spatial_groups(sources_by_pixel, config):
             pixel_coords = np.array([[s['ra'], s['dec']] for s in pixel_sources])
             neighbor_coords = np.array([[s['ra'], s['dec']] for s in all_neighbor_sources])
 
-            # Use astropy for buffer zone calculations
-            pixel_skycoords = SkyCoord(ra=pixel_coords[:, 0] * u.deg, dec=pixel_coords[:, 1] * u.deg, frame='icrs')
-            neighbor_skycoords = SkyCoord(ra=neighbor_coords[:, 0] * u.deg, dec=neighbor_coords[:, 1] * u.deg, frame='icrs')
-
-            # Find neighbors within radius using astropy
+            # Vectorized buffer zone calculation using Vincenty formula
             unique_neighbor_indices = set()
-            for i, pixel_coord in enumerate(pixel_skycoords):
-                separations = pixel_coord.separation(neighbor_skycoords).arcsecond
-                within_radius = np.where(separations <= search_radius_arcsec)[0]
+            for i in range(len(pixel_coords)):
+                separations = angular_separation(
+                    pixel_coords[i, 0], pixel_coords[i, 1],
+                    neighbor_coords[:, 0], neighbor_coords[:, 1]
+                )
+                within_radius = np.where(np.atleast_1d(separations) <= search_radius_arcsec)[0]
                 unique_neighbor_indices.update(within_radius)
 
             for idx in unique_neighbor_indices:
@@ -880,20 +879,14 @@ def compute_error_weighted_distances(sources: List[Dict]) -> np.ndarray:
     ras = np.array([s['ra'] for s in sources])
     decs = np.array([s['dec'] for s in sources])
     sigmas = np.array([s['pos_error'] for s in sources])
-    coords = SkyCoord(ra=ras * u.deg, dec=decs * u.deg, frame='icrs')
-
-    # Compute condensed distance matrix
+    # Compute condensed distance matrix using Vincenty formula
     n_pairs = n * (n - 1) // 2
     distances = np.zeros(n_pairs)
 
     idx = 0
-    for i in range(n):
-        # BUG #4 FIX: Skip last iteration where coords[i+1:] would be empty
-        if i >= n - 1:
-            break
+    for i in range(n - 1):
         # Angular separations from source i to all sources j > i
-        seps = coords[i].separation(coords[i+1:]).arcsec
-        # Handle scalar return for single remaining source
+        seps = angular_separation(ras[i], decs[i], ras[i+1:], decs[i+1:])
         seps = np.atleast_1d(seps)
         # Combined position errors
         sigma_combined = np.sqrt(sigmas[i]**2 + sigmas[i+1:]**2)
@@ -1058,21 +1051,15 @@ def get_pixel_with_boundary_buffer(pixel_id: int, pixel_sources: np.ndarray,
             neighbor_coords = np.column_stack([neighbor_array['ra'], neighbor_array['dec']])
             current_coords = np.column_stack([current_ra, current_dec])
 
-            # Use astropy for spatial query
-            current_skycoords = SkyCoord(ra=current_coords[:, 0] * u.deg, dec=current_coords[:, 1] * u.deg, frame='icrs')
-            neighbor_skycoords = SkyCoord(ra=neighbor_coords[:, 0] * u.deg, dec=neighbor_coords[:, 1] * u.deg, frame='icrs')
-
-            # Find neighbors within radius using astropy
-            neighbor_indices = []
-            for i, current_coord in enumerate(current_skycoords):
-                separations = current_coord.separation(neighbor_skycoords).arcsecond
-                within_radius = np.where(separations <= search_radius)[0]
-                neighbor_indices.append(within_radius)
-
-            # Collect unique neighbor indices
+            # Vectorized buffer zone calculation using Vincenty formula
             unique_neighbor_indices = set()
-            for indices_array in neighbor_indices:
-                unique_neighbor_indices.update(indices_array)
+            for i in range(len(current_coords)):
+                separations = angular_separation(
+                    current_coords[i, 0], current_coords[i, 1],
+                    neighbor_coords[:, 0], neighbor_coords[:, 1]
+                )
+                within_radius = np.where(np.atleast_1d(separations) <= search_radius)[0]
+                unique_neighbor_indices.update(within_radius)
 
             # Add neighbors that are within radius, avoiding duplicates
             added_source_ids = {(s['catalog_id'], s['source_id']) for s in extended_sources}
@@ -1309,34 +1296,35 @@ def precompute_pixel_densities_and_coverage(healpix_surface: Dict[int, np.ndarra
 
     return pixel_densities, pixel_coverage
 
-def calculate_source_density_prior(sources: List[Dict], pixel_id: int, config: Dict, 
-                                      pixel_densities: Dict, pixel_coverage: Dict) -> float:
+def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
+                            pixel_densities: Dict, pixel_coverage: Dict) -> float:
     """
-    Calculate Bayesian prior using Pineau et al. (2017) spurious association approach.
-    
-    Formula: prior = 1 / (1 + λ_spur)
-    
-    where:
-        - λ_spur = geometric_factor × ∏ρᵢ
-        - geometric_factor = [π × Σσᵢ² × k²]^(n-1) / (n-1)!
-        - Σσᵢ² = sum of positional variances (NOT inverse-variance weighted)
-    
-    Physical interpretation: This is the Poisson probability of zero spurious
-    associations in the acceptance region. Uses sum of variances (Pineau approach)
-    which is dominated by the worst-precision catalog.
-    
+    Calculate dimensionless spurious rate for Bayesian posterior.
+
+    Returns λ_dim = Ω × geo_factor × ∏ρ_i  (dimensionless)
+
+    Used with B_n = B_pos_rad × [Ω/(4π)]^(n-1) to compute:
+        odds = B_n × B_phot / λ_dim  (dimensionless)
+        P(H_i) = odds_i / (1 + Σ odds_j)
+
+    Unit verification:
+        geo_factor: sr^(n-1)   (from [π × Σσ² × k²]^(n-1))
+        ∏ρ_i: sr^(-n)          (n densities in sr^-1)
+        Ω: sr^1                (pixel solid angle)
+        λ_dim: sr^(n-1) × sr^(-n) × sr^1 = 1  ✓
+
     References:
-        - Pineau et al. (2017, A&A, 597, A89, Eq. 74)
         - Budavári & Szalay (2008, ApJ, 679, 301)
+        - Pineau et al. (2017, A&A, 597, A89, Eq. 74)
     """
     from math import factorial
 
     if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
-        return 1.0
+        return 1e-300
 
     n = len(sources)
     if n < 2:
-        return 1.0
+        return 1e-300
 
     # Collect densities and positional errors
     densities = []
@@ -1364,22 +1352,22 @@ def calculate_source_density_prior(sources: List[Dict], pixel_id: int, config: D
     k_sigma = config.get('search_radius_multiplier', 3.0)
     k_gamma_sq = k_sigma ** 2
 
-    # Geometric factor from Pineau Eq. 74
+    # Geometric factor from Pineau Eq. 74 (units: sr^(n-1))
     geometric_factor = (np.pi * sum_sigma_sq * k_gamma_sq) ** (n - 1)
     geometric_factor /= factorial(n - 1)
 
-    # Expected spurious associations
+    # Full density product (units: sr^(-n))
     rho_product = np.prod(densities)
-    lambda_spur = geometric_factor * rho_product
 
-    # Prior = P(true match) = P(zero spurious) = 1 / (1 + λ_spur)
-    prior = 1.0 / (1.0 + lambda_spur)
+    # Pixel solid angle (units: sr)
+    nside = config['healpix_nside']
+    omega = 4 * np.pi / (12 * nside**2)
 
-    # Numerical bounds
-    prior = max(prior, 1e-20)
-    prior = min(prior, 1.0)
+    # Dimensionless spurious rate: λ = Ω × geo × ∏ρ
+    lambda_spur = omega * geometric_factor * rho_product
+    lambda_spur = max(lambda_spur, 1e-300)
 
-    return prior
+    return lambda_spur
 
 
 
@@ -1408,7 +1396,8 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
         χ² = ∑[(position_i - position_true)² / σ_i²]
 
     Returns:
-        B_pos: Position Bayes factor (float)
+        B_pos: Position Bayes factor in sr^-(n-1) units (float).
+               Multiply by [Ω/(4π)]^(n-1) to get dimensionless B_n.
     """
     n = len(sources)
     if n < 2:
@@ -1422,51 +1411,44 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
     # Guard against zero/very small position errors
     sigmas_arcsec = np.clip(sigmas_arcsec, 1e-10, 1e10)
 
-    # Inverse variance weights
-    weights = 1.0 / (sigmas_arcsec ** 2)
+    # Convert sigmas to radians for B_pos in sr^-(n-1) units
+    sigmas_rad = np.radians(sigmas_arcsec / 3600.0)
+
+    # Inverse variance weights in rad^-2
+    weights = 1.0 / (sigmas_rad ** 2)
     sum_weights = np.sum(weights)
 
     if sum_weights <= 0:
         return 0.0
 
     # Step 1: Estimate true source position (weighted mean)
-    # This is the maximum likelihood estimate for Gaussian errors
+    # Weighted mean is unit-independent (same result in arcsec or rad)
     ra_true = np.sum(weights * ras) / sum_weights
     dec_true = np.sum(weights * decs) / sum_weights
 
     # Step 2: Calculate offsets from estimated true position
-    # IMPORTANT: Account for cos(dec) factor for RA
-    delta_ra = (ras - ra_true) * np.cos(np.radians(decs))  # degrees → sky distance
+    delta_ra = (ras - ra_true) * np.cos(np.radians(decs))  # degrees
     delta_dec = decs - dec_true  # degrees
 
-    # Convert to arcseconds for chi-squared calculation
+    # Convert to arcseconds for chi-squared (dimensionless ratio — unchanged)
     delta_ra_arcsec = delta_ra * 3600.0
     delta_dec_arcsec = delta_dec * 3600.0
 
-    # Step 3: Calculate chi-squared (sum of normalized squared distances)
+    # Step 3: Chi-squared (dimensionless: arcsec²/arcsec² = 1)
     delta_sq = delta_ra_arcsec**2 + delta_dec_arcsec**2
-    # FIXED 2025-11-29: Removed double-weighting (weights already = 1/σ²)
     chi_squared = np.sum(delta_sq / sigmas_arcsec**2)
 
-    # Step 4: Calculate likelihood components
-    # For 2D positions (RA, Dec), covariance matrices are 2×2
-    # FIXED 2025-11-29: Corrected for 2D positions (was using 1D formulas)
-    # Determinant of combined 2×2 covariance: det(Σ) = (∑w_i)^(-2)
+    # Step 4: Determinants in radians for proper sr^-(n-1) units
+    # det(Σ) = (∑w_i)^(-2) in rad^4
     det_Sigma = 1.0 / (sum_weights ** 2)
 
-    # Product of individual 2×2 determinants: ∏det(V_i) = ∏σ_i^4 (for isotropic errors)
-    det_product = np.prod(sigmas_arcsec ** 4)
+    # ∏det(V_i) = ∏σ_i^4 in rad^(4n)
+    det_product = np.prod(sigmas_rad ** 4)
 
-    # Step 5: Position Bayes factor (Pineau chi-squared + Budavári normalization)
+    # Step 5: B_pos in sr^-(n-1) (Pineau chi-squared + Budavári normalization)
     # B_pos = √[det(Σ) / ∏det(V_i)] × exp(-χ²/2) × 2^(n-1)
-
-    # Log-space for numerical stability (with epsilon guards)
     log_det_ratio = 0.5 * (np.log(max(det_Sigma, 1e-300)) - np.log(max(det_product, 1e-300)))
     log_exponential = -0.5 * chi_squared
-    # FIXED 2025-01-07: Changed from -(n-1)*log(2π) to +(n-1)*log(2)
-    # The (2π)^(n-1) was a probability density normalization, but we need a Bayes factor.
-    # Using 2^(n-1) (Budavári & Szalay 2008) correctly rewards n-way matches when
-    # sources are well-aligned. See NWAY implementation for reference.
     log_normalization = (n - 1) * np.log(2)
 
     log_B_pos = log_det_ratio + log_exponential + log_normalization
@@ -2351,78 +2333,94 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
                                 pixel_densities: Dict,
                                 pixel_coverage: Dict) -> Dict:
     """
-    Calculate Bayes factor with streaming distance calculation - no matrix storage.
+    Calculate dimensionless odds for a match hypothesis.
 
-    Uses Pineau et al. (2017) joint likelihood approach for position likelihood.
+    Computes:
+        B_n    = B_pos_rad × [Ω/(4π)]^(n-1)   (dimensionless)
+        λ      = Ω × geo × ∏ρ                  (dimensionless)
+        odds   = B_n × B_phot / λ              (dimensionless)
+
+    Returns B_total = odds (dimensionless) for posterior computation:
+        P(H_i) = odds_i / (1 + Σ odds_j)
 
     References:
         - Pineau et al. 2017, A&A, 597, A89 (position likelihood)
-        - Budavári & Szalay 2008, ApJ, 679, 301 (Bayesian framework, 2^(n-1) normalization)
+        - Budavári & Szalay 2008, ApJ, 679, 301 (Bayesian framework)
     """
 
     if len(sources) < 2:
         return {'B_pos': 0.0, 'B_phot': 1.0, 'prior': 1.0, 'B_total': 0.0}
 
     # BUG #3 FIX: Validate config in multiprocessing context
-    # Ensure required keys have safe defaults if missing (can happen in child processes)
     if config is None:
         return {'B_pos': 0.0, 'B_phot': -99, 'prior': -99, 'B_total': 0.0, 'match_probability': -99}
 
     min_threshold = config.get('min_bayes_factor_threshold', 1e-6)
+    n = len(sources)
+    nside = config['healpix_nside']
+    omega = 4 * np.pi / (12 * nside**2)
 
     # ===================================================================
-    # 1. POSITION LIKELIHOOD CALCULATION (Pineau et al. 2017)
+    # 1. POSITION LIKELIHOOD (Pineau et al. 2017) — in sr^-(n-1) units
     # ===================================================================
-    # Estimates true position as weighted mean, measures chi-squared from it
-    # Better for n-way matches with mixed precisions
     B_pos = calculate_pineau_position_likelihood(sources, config)
 
-
     if B_pos < min_threshold:  # Early exit for bad positional matches
-        return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': B_pos, 'match_probability': -99}
+        return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': 0.0, 'match_probability': -99}
 
-    # 2. Prior calculation
-    if pixel_densities and pixel_id is not None:
-        prior = calculate_source_density_prior(sources, pixel_id, config, pixel_densities, pixel_coverage)
-    else:
-        match_probability = B_pos / (B_pos + 1.0)
-        return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': B_pos, 'match_probability': match_probability}
-
-    # Convert to log-space for numerical stability
+    # ===================================================================
+    # 2. DIMENSIONLESS POSITION BAYES FACTOR (Budavári & Szalay 2008)
+    # ===================================================================
+    # B_n = B_pos × [Ω/(4π)]^(n-1)  — sr^-(n-1) × sr^(n-1) = dimensionless
     log_B_pos = np.log(max(B_pos, 1e-300))
-    log_prior = np.log(max(prior, 1e-300))
+    log_omega_4pi = np.log(omega / (4 * np.pi))
+    log_B_n = log_B_pos + (n - 1) * log_omega_4pi
 
-    # Early exit using posterior probability threshold (adapts to field density)
+    # ===================================================================
+    # 3. SPURIOUS RATE λ (dimensionless)
+    # ===================================================================
+    if pixel_densities and pixel_id is not None:
+        lambda_spur = calculate_spurious_rate(sources, pixel_id, config, pixel_densities, pixel_coverage)
+    else:
+        # No density info: assume λ=1 (equal prior odds)
+        B_n = np.exp(np.clip(log_B_n, -700, 700))
+        match_probability = B_n / (B_n + 1.0)
+        return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': B_n, 'match_probability': match_probability}
+
+    prior = 1.0 / (1.0 + lambda_spur)  # For display/output only
+    log_lambda = np.log(max(lambda_spur, 1e-300))
+
+    # Position-only odds (dimensionless): B_n / λ
+    log_odds_pos = log_B_n - log_lambda
+    odds_pos = np.exp(np.clip(log_odds_pos, -700, 700))
+    posterior_pos_only = odds_pos / (odds_pos + 1.0)
+
+    # Early exit using posterior probability threshold
     posterior_threshold = config.get('posterior_probability_threshold', 0.05)
 
-    # Calculate posterior from position + prior only in log-space
-    log_B_pos_prior = log_B_pos + log_prior
-    B_pos_times_prior = np.exp(np.clip(log_B_pos_prior, -700, 700))
-    posterior_pos_only = B_pos_times_prior / (B_pos_times_prior + 1.0)
-
-    # Early exit if position evidence is extremely weak
-    # Use 10% of threshold (even strong photometry won't help)
     if posterior_pos_only < posterior_threshold * 0.1:
-        match_probability = B_pos_times_prior / (B_pos_times_prior + 1.0)
-        return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': B_pos_times_prior, 'match_probability': match_probability}
+        match_probability = posterior_pos_only
+        return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': odds_pos, 'match_probability': match_probability}
 
-    # 3. Photometric calculation
+    # ===================================================================
+    # 4. PHOTOMETRIC LIKELIHOOD
+    # ===================================================================
     if photometric_distributions:
         B_phot = calculate_photometric_bayes_factor(sources, config, photometric_distributions)
     else:
-        match_probability = B_pos_times_prior / (B_pos_times_prior + 1.0)
-        return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': B_pos_times_prior, 'match_probability': match_probability}
+        match_probability = posterior_pos_only
+        return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': odds_pos, 'match_probability': match_probability}
 
-    # Total in log-space
+    # ===================================================================
+    # 5. FINAL DIMENSIONLESS ODDS: odds = B_n × B_phot / λ
+    # ===================================================================
     log_B_phot = np.log(max(B_phot, 1e-300))
-    log_B_total = log_B_pos + log_B_phot + log_prior
+    log_odds = log_B_n + log_B_phot - log_lambda
+    odds = np.exp(np.clip(log_odds, -700, 700))
 
-    # Convert back for compatibility
-    B_total = np.exp(np.clip(log_B_total, -700, 700))
+    match_probability = odds / (odds + 1.0)
 
-    match_probability = B_total / (B_total + 1.0)
-
-    return {'B_pos': B_pos, 'B_phot': B_phot, 'prior': prior, 'B_total': B_total, 'match_probability': match_probability}
+    return {'B_pos': B_pos, 'B_phot': B_phot, 'prior': prior, 'B_total': odds, 'match_probability': match_probability}
 
 
 def solve_global_budavari_assignment(all_group_results: List[Tuple]) -> List[Dict]:
@@ -2591,18 +2589,35 @@ def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict])
 
 
 
-def compute_q_distribution_from_matches(spatial_groups: List[List[Dict]], cat1_id: int, cat2_id: int, config: Dict) -> Dict:
+def preindex_spatial_groups_by_catalog_pairs(spatial_groups: List[List[Dict]]) -> Dict[Tuple[int, int], List[int]]:
+    """Build index mapping catalog pairs to relevant group indices (single pass)."""
+    catalog_pair_index = defaultdict(list)
+    for group_idx, group in enumerate(spatial_groups):
+        group_catalog_ids = sorted({s['catalog_id'] for s in group})
+        for i in range(len(group_catalog_ids)):
+            for j in range(i + 1, len(group_catalog_ids)):
+                catalog_pair_index[(group_catalog_ids[i], group_catalog_ids[j])].append(group_idx)
+    return dict(catalog_pair_index)
+
+
+def compute_q_distribution_from_matches(spatial_groups: List[List[Dict]], cat1_id: int, cat2_id: int, config: Dict,
+                                        catalog_pair_index: Optional[Dict] = None) -> Dict:
     """Extract q(m) from spatially matched sources only"""
     q_data = []
 
-    for group in tqdm(spatial_groups, desc=f"Computing q-dist cats {cat1_id}-{cat2_id}"):
-        # Early filter: skip groups without both required catalogs
-        group_catalog_ids = {s['catalog_id'] for s in group}
-        if cat1_id not in group_catalog_ids or cat2_id not in group_catalog_ids:
-            continue
+    # Use pre-built index if available, otherwise scan all groups
+    if catalog_pair_index is not None:
+        pair_key = (min(cat1_id, cat2_id), max(cat1_id, cat2_id))
+        relevant_indices = catalog_pair_index.get(pair_key, [])
+        groups_to_process = [spatial_groups[idx] for idx in relevant_indices]
+    else:
+        groups_to_process = spatial_groups
 
+    for group in groups_to_process:
         cat1_sources = [s for s in group if s['catalog_id'] == cat1_id]
         cat2_sources = [s for s in group if s['catalog_id'] == cat2_id]
+        if not cat1_sources or not cat2_sources:
+            continue
 
         # Random sampling for large groups to prevent computational explosion
         max_pairs = 10000  # Configurable
@@ -2811,11 +2826,13 @@ def precompute_all_photometric_distributions(catalogs: List[pd.DataFrame], confi
         return distributions
 
     print("Computing photometric distributions using q(m) from matches and n(m) from random pairs...")
+    print("Pre-indexing spatial groups by catalog pairs...")
+    catalog_pair_index = preindex_spatial_groups_by_catalog_pairs(spatial_groups)
     catalog_pairs = [(i, j) for i in range(N) for j in range(i+1, N)]
 
     for cat1_id, cat2_id in tqdm(catalog_pairs, desc="Computing photometric distributions"):
-        # Compute q(m) from spatial matches
-        q_dist = compute_q_distribution_from_matches(spatial_groups, cat1_id, cat2_id, config)
+        # Compute q(m) from spatial matches (using pre-built index)
+        q_dist = compute_q_distribution_from_matches(spatial_groups, cat1_id, cat2_id, config, catalog_pair_index)
 
         # Compute n(m) from actual random pairs 
         pair_key = (cat1_id, cat2_id)
@@ -3570,35 +3587,29 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
 def resolve_overlapping_matches(all_matches):
     """
     Resolve sources that appear in multiple groups by selecting best match.
-    Called after Bayesian matching completes.
+    Safety net for boundary-buffered overlaps (solve_global_budavari_assignment
+    handles within-group conflicts; this catches cross-pixel duplicates).
+    Greedy: sort by posterior, accept match only if no source already used.
     """
     if not all_matches:
         return []
 
-    # Group matches by source
-    source_to_matches = defaultdict(list)
+    # Sort all matches by posterior probability (highest first)
+    sorted_matches = sorted(all_matches, key=lambda m: m.get('posterior_probability', 0), reverse=True)
 
-    for match in all_matches:
-        for source in match.get('sources', []):
-            source_key = (source['catalog_id'], source['source_id'])
-            source_to_matches[source_key].append(match)
-
-    # Resolve conflicts by selecting highest posterior probability
+    # Greedy selection: iterate matches, skip any that share a source with an accepted match
     unique_matches = []
-    processed_sources = set()
+    used_sources = set()
 
-    for source_key, candidate_matches in source_to_matches.items():
-        if source_key in processed_sources:
-            continue
-
-        # Select best match (highest posterior probability)
-        best_match = max(candidate_matches, key=lambda m: m.get('posterior_probability', 0))
-        unique_matches.append(best_match)
-
-        # Mark all sources in this match as processed
-        for source in best_match.get('sources', []):
-            key = (source['catalog_id'], source['source_id'])
-            processed_sources.add(key)
+    for match in sorted_matches:
+        match_sources = set(
+            (source['catalog_id'], source['source_id'])
+            for source in match.get('sources', [])
+        )
+        # Accept only if NO source in this match is already used
+        if not (match_sources & used_sources):
+            unique_matches.append(match)
+            used_sources.update(match_sources)
 
     print(f"Deduplication: {len(all_matches)} -> {len(unique_matches)} matches")
     return unique_matches

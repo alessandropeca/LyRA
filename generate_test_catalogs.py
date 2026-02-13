@@ -164,11 +164,18 @@ def generate_catalog(cat_id, true_ra, true_dec, true_mags, n_sources, pos_error,
     all_dec = np.concatenate([real_dec, noise_dec])
     all_mags_base = np.concatenate([real_mags_base, noise_mags_base])
 
+    # Ground truth mapping: real detections -> true source index, noise -> -1
+    true_source_ids = np.concatenate([
+        detected_indices,
+        np.full(n_noise, -1, dtype=int)
+    ])
+
     # Shuffle
     shuffle_idx = np.random.permutation(len(all_ra))
     all_ra = all_ra[shuffle_idx]
     all_dec = all_dec[shuffle_idx]
     all_mags_base = all_mags_base[shuffle_idx]
+    true_source_ids = true_source_ids[shuffle_idx]
 
     # Build DataFrame
     n_final = len(all_ra)
@@ -203,7 +210,7 @@ def generate_catalog(cat_id, true_ra, true_dec, true_mags, n_sources, pos_error,
                 base_err = 0.01 + 0.1 * (mags - MAG_MIN) / (MAG_MAX - MAG_MIN)
                 data[f'{col_name}_err'] = base_err * np.random.uniform(0.8, 1.2, n_final)
 
-    return pd.DataFrame(data)
+    return pd.DataFrame(data), true_source_ids
 
 
 def generate_config_file(output_dir, n_catalogs):
@@ -256,26 +263,50 @@ output_column_errors:
         config += f"  - [{', '.join(err_cols)}]\n"
 
     config += f"""
-# Matching parameters
+# Fallback weighting scheme when errors unavailable
+averaging_fallback: "equal"
+
+# ========== MATCHING THRESHOLDS ==========
+
+posterior_probability_threshold: !!float 1e-50
+min_bayes_factor_threshold: !!float 1e-30
+
+# ========== MATCHING PARAMETERS ==========
+
 search_radius_multiplier: 3.0
-min_bayes_factor_threshold: 1e-30
-posterior_probability_threshold: 1e-50
+spatial_group_extent_multiplier: 2.5
+random_pair_separation_multiplier: 2.5
 
-# Processing
-healpix_nside: 512
+# ========== PROCESSING PARAMETERS ==========
+
 n_cpus: 4
+healpix_nside: 512
 
-# Output
+# Output settings
 output_dir: results_test/
 save_diagnostics: true
+save_plots: true
 export_csv: true
 
-# Smart catalog selection (for 100+ catalogs)
+# ========== HYPOTHESIS GENERATION ==========
+
+hypothesis_exhaustive_threshold: 20
+hypothesis_quality_percentile: 50
+knn_k: 10
+separation_matrix_threshold: 500
+max_hypotheses_per_group: 100000
+
+# ========== SMART CATALOG SELECTION (100+ CATALOGS) ==========
+
 smart_catalog_selection_threshold: 6
 max_n_way_match: 10
 knn_k_hypothesis_min: 4
 knn_k_hypothesis_max: 6
+adaptive_k_sigma_threshold: 2.0
 min_B_pos_improvement: 1.1
+
+# Reproducibility
+random_seed: 42
 """
 
     return config
@@ -296,16 +327,27 @@ def main():
         N_TRUE_SOURCES, RA_CENTER, DEC_CENTER, SKY_RADIUS
     )
 
+    # Save ground truth: true source positions and magnitudes
+    gt_sources = pd.DataFrame({
+        'true_source_id': np.arange(N_TRUE_SOURCES),
+        'ra_true': true_ra,
+        'dec_true': true_dec,
+        'mag_true': true_mags,
+    })
+    gt_sources.to_parquet(Path(OUTPUT_DIR) / 'ground_truth_sources.parquet', index=False)
+    print(f"  Saved ground_truth_sources.parquet ({N_TRUE_SOURCES} true sources)")
+
     # Generate each catalog
     print(f"\nGenerating {N_CATALOGS} catalogs:")
     print("-" * 60)
 
+    all_gt_detections = []
     for i in range(N_CATALOGS):
         n_sources = SOURCE_COUNTS[i]
         pos_error = POSITION_ERRORS[i]
         mag_cols = MAGNITUDE_COLUMNS[i]
 
-        df = generate_catalog(i, true_ra, true_dec, true_mags, n_sources, pos_error, mag_cols)
+        df, true_source_ids = generate_catalog(i, true_ra, true_dec, true_mags, n_sources, pos_error, mag_cols)
 
         # Save catalog
         output_path = Path(OUTPUT_DIR) / f"catalog_{i:02d}.{OUTPUT_FORMAT}"
@@ -314,11 +356,26 @@ def main():
         else:
             df.to_csv(output_path, index=False)
 
+        # Collect ground truth detection mapping
+        gt_det = pd.DataFrame({
+            'catalog_id': i,
+            'source_id': np.arange(len(df)),
+            'true_source_id': true_source_ids,
+            'is_real': true_source_ids >= 0,
+        })
+        all_gt_detections.append(gt_det)
+
         # Print summary
+        n_real = (true_source_ids >= 0).sum()
         mag_col_names = [col[0] for col in mag_cols]
-        print(f"  Catalog {i:2d}: {len(df):5d} sources, "
+        print(f"  Catalog {i:2d}: {len(df):5d} sources ({n_real:3d} real), "
               f"pos_err={pos_error:5.1f}\", "
               f"mags: {', '.join(mag_col_names[:3])}...")
+
+    # Save combined ground truth detections
+    gt_detections = pd.concat(all_gt_detections, ignore_index=True)
+    gt_detections.to_parquet(Path(OUTPUT_DIR) / 'ground_truth_detections.parquet', index=False)
+    print(f"\n  Saved ground_truth_detections.parquet ({len(gt_detections)} detections)")
 
     # Generate config file
     config_content = generate_config_file(OUTPUT_DIR, N_CATALOGS)

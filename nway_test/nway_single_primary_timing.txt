@@ -1,0 +1,6 @@
+NWAY single-primary total time: 5.98 seconds
+Primary catalog: 0
+Search radius: 45.0 arcsec
+Prior completeness: 0.3
+N catalogs: 10
+Total matches: 153

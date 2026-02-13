@@ -1,0 +1,7 @@
+NWAY total time: 368.15 seconds
+Search radius: 45.0 arcsec
+Prior completeness: 0.3
+N catalogs: 10
+N primary runs: 10
+Total matches (before dedup): 16194
+Total matches (after dedup): 12346

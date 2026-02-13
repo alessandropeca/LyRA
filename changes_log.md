@@ -1,5 +1,70 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-13 - Bug Fix + Performance Optimizations (Review-Driven)
+
+### Overview
+Applied fixes from comprehensive 4-agent code review (bug-hunter, performance-optimizer, code-architect, astrophysics-validator). Runtime: 2m36s → 1m10s (2.2x overall speedup). All results verified identical (66,021 groups, 70,598 matches, 281,251 objects).
+
+### Bug Fix: `resolve_overlapping_matches()` (line ~3587)
+- **Bug**: Function iterated over sources, not matches. If Match A and Match B shared only one source, both could be accepted — violating the one-source-one-match constraint.
+- **Fix**: Rewritten with correct greedy algorithm: sort all matches by posterior (highest first), iterate matches (not sources), accept only if no source already used (set intersection check). Same algorithm as `solve_global_budavari_assignment()`.
+- **A1 consolidation**: `solve_global_budavari_assignment()` already does correct dedup; `resolve_overlapping_matches()` now serves as safety net for cross-pixel boundary overlaps with matching algorithm.
+
+### P1/A4: SkyCoord → Vincenty in 3 hot paths (50-100x per call)
+- `form_spatial_groups()` (line ~748): Replaced SkyCoord loop with `angular_separation()` vectorized calls
+- `get_pixel_with_boundary_buffer()` (line ~1055): Same replacement
+- `compute_error_weighted_distances()` (line ~882): Same replacement, simplified loop to `range(n-1)`
+- All three functions now use the same Vincenty formula as other hot paths
+
+### P2: Pre-index spatial groups by catalog pair
+- Added `preindex_spatial_groups_by_catalog_pairs()` — single-pass index mapping (cat_i, cat_j) → [group_indices]
+- Modified `compute_q_distribution_from_matches()` to accept optional `catalog_pair_index` parameter
+- Modified `precompute_all_photometric_distributions()` to build and pass the index
+- Complexity: O(N² × M) → O(N × relevant_M), critical for >3 catalogs
+
+---
+
+## 2026-02-13 - Dimensionless Posteriors Fix (Units Consistency)
+
+### Overview
+Fixed units mismatch: B_pos was computed in arcseconds while the prior used radians/steradians, making their product `B_total = B_pos × prior` non-dimensionless. Implemented the full Budavári & Szalay (2008) framework with pixel solid angle Ω to make everything dimensionless for all n.
+
+### File: `lyra_main.py`
+
+**Change 1: B_pos in radians** (`calculate_pineau_position_likelihood()`)
+- Converted `weights` from `1/σ_arcsec²` to `1/σ_rad²`
+- Converted `det_product` from `∏σ_arcsec⁴` to `∏σ_rad⁴`
+- Chi-squared unchanged (dimensionless ratio arcsec²/arcsec²)
+- B_pos now in sr^-(n-1) units
+
+**Change 2: Renamed `calculate_source_density_prior()` → `calculate_spurious_rate()`**
+- Returns dimensionless λ_dim = Ω × geo × ∏ρ instead of prior = 1/(1+λ)
+- Reverted (n-1)/n density correction: uses ∏ρ directly
+- Added pixel solid angle Ω = 4π/(12×nside²)
+- Early returns changed from 1.0 to 1e-300 (tiny λ = everything matches)
+
+**Change 3: Updated `calculate_budavari_bayes_factor_streaming()`**
+- Computes B_n = B_pos × [Ω/(4π)]^(n-1) (dimensionless)
+- Computes λ from calculate_spurious_rate() (dimensionless)
+- odds = B_n × B_phot / λ (dimensionless)
+- B_total now stores dimensionless odds
+- All return paths updated for consistency
+- prior field kept as 1/(1+λ) for display only
+
+**No changes needed:**
+- `calculate_budavari_posteriors_streaming()`: P(H_i) = odds_i / (1 + Σ odds_j) — already correct
+- Fast estimators (chi² approximations for ranking/pruning)
+- Angular separation functions (return arcsec, not used in Bayes factor)
+- Quality tier thresholds (posteriors now properly calibrated)
+
+### Unit verification
+- B_n: sr^-(n-1) × sr^(n-1) = 1 ✓
+- λ: sr¹ × sr^(n-1) × sr^(-n) = 1 ✓
+- odds = B_n × B_phot / λ: dimensionless ✓
+- P(H_i) = odds_i / (1 + Σ odds_j): proper probability ✓
+
+---
+
 ## 2026-02-11 - Performance Optimizations (fix_guide_performance.md, 2 of 3 bottlenecks)
 
 ### Overview

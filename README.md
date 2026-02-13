@@ -11,7 +11,7 @@ LyRA performs probabilistic source association across multiple astronomical cata
 - **Bayesian Matching**: Computes posterior probabilities for all possible source associations
 - **Multi-Catalog Support**: Matches across 2 to 100+ catalogs simultaneously
 - **Position Uncertainty Handling**: Properly weights sources by measurement precision
-- **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation
+- **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation and pre-indexed photometric distributions
 - **Quality Classification**: SECURE/RELIABLE/POSSIBLE/UNSURE tiers for easy filtering
 
 ## Installation
@@ -80,16 +80,19 @@ See `config.yaml` for a complete example with all parameters.
 LyRA implements a Bayesian cross-matching framework combining:
 
 - **Pineau et al. (2017)**, A&A, 597, A89 - Position likelihood calculation (chi-squared from weighted mean)
-- **Budavari & Szalay (2008)**, ApJ, 679, 301 - Bayesian framework and 2^(n-1) normalization
+- **Budavari & Szalay (2008)**, ApJ, 679, 301 - Bayesian framework, dimensionless posteriors
 - **Sutherland & Saunders (1992)**, MNRAS, 259, 413 - Likelihood ratio methodology
 
-The matching probability for each hypothesis is:
+All quantities are **dimensionless** for any number of catalogs n >= 2:
 
 ```
-P(match | data) = B_total / (1 + sum(B_i))
-
-where B_total = B_pos x B_phot x prior
+B_n   = B_pos × [Ω/(4π)]^(n-1)       dimensionless position Bayes factor
+λ     = Ω × geo × ∏ρ_i               dimensionless spurious rate
+odds  = B_n × B_phot / λ              dimensionless odds ratio
+P(H_i) = odds_i / (1 + Σ odds_j)     proper probability in [0,1]
 ```
+
+See `THEORY_GUIDE.md` for a detailed derivation and worked examples.
 
 ## Example Use Case
 
@@ -107,7 +110,9 @@ angular_resolutions: [15, 1, 2]
 
 ## Documentation
 
-For detailed implementation notes, mathematical framework, and architecture details, see the local documentation files.
+- **`THEORY_GUIDE.md`** - Complete mathematical framework with derivations and worked examples
+- **`CLAUDE.md`** - Implementation notes, architecture details, and change history
+- **`changes_log.md`** - Detailed log of all code modifications
 
 ## License
 

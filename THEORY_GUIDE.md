@@ -207,39 +207,42 @@ We generate **all possible cross-catalog combinations**:
 
 ### The Bayesian Framework
 
-For each hypothesis Hₖ, we calculate:
+For each hypothesis Hₖ, we compute dimensionless **odds** and then posterior probabilities:
 
 ```
-P(Hₖ | positions, magnitudes) = Bₖ / (1 + ∑ᵢ Bᵢ)
+odds_k = B_n_k × B_phot_k / λ_k        (dimensionless)
+
+P(Hₖ | data) = odds_k / (1 + ∑ᵢ odds_i)   (proper probability)
 ```
 
-Where **Bₖ** is the **Bayes Factor** - the ratio of probabilities with/without the match:
-
-```
-Bₖ = P(Data | Hₖ) × P(Hₖ) / P(Data | H₀) × P(H₀)
-```
-
-Since P(H₀) is typically set to 1, this simplifies to:
-
-```
-Bₖ = P(Data | Match) × P(Match) / P(Data | No Match)
-```
+Where:
+- **B_n**: Dimensionless positional Bayes factor (how well do positions agree?)
+- **B_phot**: Photometric Bayes factor (do colors/magnitudes support the match?)
+- **λ**: Spurious association rate (how likely is this alignment by chance?)
 
 ---
 
 ## 5. The Mathematical Framework {#mathematical-framework}
 
-### Three Components of the Bayes Factor
+### Three Components of the Posterior
 
-The total Bayes factor decomposes into three independent parts:
+The posterior for each hypothesis is computed from three dimensionless quantities:
 
 ```
-B_total = B_pos × B_phot × π
+odds = B_n × B_phot / λ
+
+where:
+  B_n = B_pos × [Ω/(4π)]^(n-1)    (dimensionless position Bayes factor)
+  λ   = Ω × geo × ∏ρ_i            (dimensionless spurious rate)
+
+P(H_i | data) = odds_i / (1 + Σ_j odds_j)
 ```
 
-1. **B_pos**: Positional Bayes factor (how well do positions agree?)
-2. **B_phot**: Photometric Bayes factor (do colors/magnitudes make sense?)  
-3. **π**: Prior (how crowded is this region? What's the chance of random alignment?)
+1. **B_n**: Dimensionless positional Bayes factor (how well do positions agree?)
+2. **B_phot**: Photometric Bayes factor (do colors/magnitudes make sense?)
+3. **λ**: Spurious association rate (how likely is this alignment by chance?)
+
+**Unit verification**: B_n is dimensionless (sr^-(n-1) × sr^(n-1) = 1), B_phot is dimensionless (ratio), λ is dimensionless (sr × sr^(n-1) × sr^(-n) = 1), so odds is dimensionless for all n.
 
 Let's examine each component:
 
@@ -282,10 +285,22 @@ B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2
 - **(∏wᵢ)/(∑wᵢ)**: Weight factor (higher for well-measured sources)
 - **exp(...)**: Exponential penalty for large separations
 
+**Units**: When weights w_i = 1/σ_i² are computed in **radians**, B_pos has units of sr^-(n-1). The chi-squared exponent is dimensionless (computed in any consistent unit — arcseconds are fine since they cancel in the ratio).
+
+To make B_pos dimensionless, we multiply by the HEALPix pixel solid angle:
+
+```
+B_n = B_pos × [Ω/(4π)]^(n-1)
+
+where Ω = 4π / (12 × nside²)  is the pixel solid angle in steradians
+```
+
 **Physical interpretation**:
 - **Compact groups of well-measured sources** → Large B_pos
 - **Spread-out groups or poorly-measured sources** → Small B_pos
 - **Exponential dependence** → Small position errors much more important than large ones
+- **For n=2**: Ω cancels in the final odds ratio (no pixel-size dependency)
+- **For n≥3**: Ω properly accounts for multi-way coincidence geometry
 
 ### 2. Photometric Bayes Factor (B_phot)
 
@@ -334,133 +349,88 @@ Real X-ray/optical matches show specific color patterns:
 
 Random pairs show no correlation between X-ray flux and optical color.
 
-### 3. Prior (π)
+### 3. Spurious Association Rate (λ)
 
-**Question**: Before looking at positions and colors, what's the probability this match is real based on source density?
+**Question**: How likely is it that n sources from different catalogs would align by pure chance?
 
-#### Budavári & Szalay Combined-Error Prior (Correct Implementation)
+#### The Dimensionless Spurious Rate
 
-For N-way catalog matching, the prior must use **consistent error handling** with B_pos. The correct formula uses the **combined positional uncertainty**:
+The spurious rate λ quantifies the expected number of chance n-way alignments within the search volume. It is computed as:
 
-**Correct Formula**:
 ```
-σ_combined = (Σᵢ 1/σᵢ²)^(-1/2)     # Combined positional uncertainty
-Ω = π × (k × σ_combined)²          # Combined search area (steradians)
-
-π = (Ω/4π)^(n-1) / ∏ᵢ₌₁ⁿ ρᵢ
+λ = Ω × geo × ∏ρᵢ
 ```
 
 **Where**:
-- **σᵢ**: Position error of source i (arcseconds)
-- **σ_combined**: Effective uncertainty when combining all measurements
-- **Ω**: Combined search area (dominated by most precise catalog)
-- **ρᵢ**: Local source density of catalog i (sources per steradian)
-- **n-1**: Exponent because n sources have (n-1) relative position constraints
+- **Ω = 4π/(12 × nside²)**: HEALPix pixel solid angle (steradians)
+- **geo = [π × Σσᵢ² × k²]^(n-1) / (n-1)!**: Geometric search volume factor (sr^(n-1))
+- **∏ρᵢ**: Product of local source densities from all n catalogs (sr^(-n))
+- **σᵢ**: Position errors in radians
+- **k**: Search radius multiplier (default: 3.0σ)
 
-**Physical Interpretation**:
+**Unit check**: sr × sr^(n-1) × sr^(-n) = 1 (dimensionless for all n)
 
-The combined uncertainty approach correctly answers: **"What's the probability that n random sources would all fall within the effective positional uncertainty region?"**
+#### Physical Interpretation
 
-| Aspect | Meaning |
-|--------|---------|
-| **σ_combined** | Effective position error (dominated by most precise) |
-| **Ω** | Search area where true source could be |
-| **(n-1) exponent** | n sources have (n-1) independent constraints |
-| **∏ρᵢ** | Joint probability of finding sources from all catalogs |
+| Quantity | Meaning |
+|----------|---------|
+| **geo** | Size of the positional search volume where n sources could align |
+| **∏ρᵢ** | Joint probability density of finding one source from each catalog |
+| **Ω** | Local survey area (pixel solid angle) |
+| **λ << 1** | Chance alignments are rare → matches likely real |
+| **λ >> 1** | Field is crowded → spurious matches dominate |
 
-**Key Property**: Adding a high-precision catalog **reduces** σ_combined, which **partially compensates** for the additional density factor. This correctly reflects that more precise measurements increase confidence.
+The factorial (n-1)! in the geometric factor accounts for the fact that the ordering of associations doesn't matter.
 
-**Example Calculation** (Group 1007):
+#### How It Enters the Posterior
 
-For X-ray (σ=1.84"), VHS (σ=0.1"), SPIES (σ=0.5"):
+The spurious rate appears in the denominator of the odds ratio:
 
 ```
-σ_combined = 1/√(1/1.84² + 1/0.1² + 1/0.5²)
-           = 1/√(0.295 + 100 + 4)
-           = 1/√104.3
-           ≈ 0.098"
+odds = B_n × B_phot / λ
 ```
 
-The VHS precision dominates, giving a much smaller search area than per-catalog approaches.
+- **B_n > λ**: Positional evidence outweighs chance alignment → odds > 1 → likely match
+- **B_n < λ**: Chance alignment more likely → odds < 1 → likely spurious
 
-With typical densities:
+#### Example Calculation
+
+For X-ray (σ=1.84"), VHS (σ=0.1"), SPIES (σ=0.5") at nside=512:
+
 ```
-Ω ≈ 7.6×10⁻¹⁰ sr (at 3σ)
-prior = (Ω/4π)^2 / (ρ_X × ρ_VHS × ρ_SPIES) ≈ reasonable value
-```
+σ_rad = [8.92e-6, 4.85e-7, 2.42e-6] radians
+Σσ² = 8.58e-11 rad²
+k = 3.0
 
-This allows 3-way matches with excellent positions to be found!
+geo = [π × 8.58e-11 × 9]^2 / 2! = 2.93e-18 sr²
+∏ρ = ρ_X × ρ_VHS × ρ_SPIES  (sources/sr³)
+Ω = 4π/(12 × 512²) = 3.99e-6 sr
 
-#### Why Per-Catalog Search Areas Are Wrong
-
-**The Problematic Approach** (previously used):
-```
-For each catalog i:
-    Ωᵢ = π × (k × σᵢ)²     # Each catalog uses its OWN error
-    λᵢ = ρᵢ × Ωᵢ
-
-π = 1/(1 + ∏λᵢ)  or  π = ∏[1/(1+λᵢ)]
+λ = Ω × geo × ∏ρ  (dimensionless)
 ```
 
-**Why This Fails for N-way Matching**:
+#### Behavior at Different n
 
-1. **Inconsistent with B_pos**: B_pos uses combined σ, but prior uses per-catalog Ω
-2. **X-ray dominates unfairly**: Large σ_X creates large Ω_X that dominates the product
-3. **Double penalization**: Each catalog adds penalty regardless of positional agreement
+**For n=2**: Ω cancels in the odds ratio B_n/λ — the posterior depends only on positional evidence relative to local density, with no pixel-size dependency.
 
-**Example of the Problem** (Group 1007):
-
-Per-catalog approach gives:
-- 3-way match: prior = 0.00267
-- 2-way match (VHS+SPIES): prior = 0.617
-- **Ratio: 231×** - 3-way can never win!
-
-Combined-error approach gives comparable priors, allowing B_pos to determine the winner.
-
-#### Comparison of Prior Formulas
-
-| Aspect | Per-Catalog Ω (Wrong) | Combined σ (Correct) |
-|--------|----------------------|---------------------|
-| **Error handling** | Each catalog uses own σ | Uses weighted combination |
-| **Consistency with B_pos** | ❌ Inconsistent | ✅ Consistent |
-| **N-way scaling** | Penalizes severely | Scales properly |
-| **Physical interpretation** | Contamination in separate areas | Contamination in joint area |
-| **Literature support** | Sutherland & Saunders (2-way only) | Budavári & Szalay (N-way) |
-
-#### When to Use This Prior
-
-**Correct for all N-way matching**:
-- ✅ Multi-wavelength counterpart identification
-- ✅ Physical association assumed (e.g., AGN in multiple bands)
-- ✅ Goal is identifying correct pairing in crowded fields
-- ✅ X-ray/optical/IR surveys (correlated sources)
-- ✅ Scales properly to 10+ catalogs
+**For n≥3**: Ω does NOT cancel. The Ω^(n-2) residual properly reflects that multi-way coincidences in smaller sky areas are more significant — a 3-way alignment within a tiny pixel is much less likely to be spurious than in a large pixel.
 
 #### Literature Support
 
-- **Budavári & Szalay (2008, ApJ, 679, 301)**: Original Bayesian framework with combined errors
-- **Pineau et al. (2017, A&A, 597, A89, Eq. 65)**: N-way matching with combined uncertainty
-- **Sutherland & Saunders (1992, MNRAS, 259, 413)**: Combined error approach for 2-way
-- **Salvato et al. (2018, MNRAS, 473, 4937)**: NWAY uses consistent error treatment
+- **Pineau et al. (2017, A&A, 597, A89, Eq. 74)**: Geometric factor derivation
+- **Budavári & Szalay (2008, ApJ, 679, 301)**: Bayesian framework with pixel solid angle
+- **Sutherland & Saunders (1992, MNRAS, 259, 413)**: Likelihood ratio methodology
 
-#### Statistical Independence from B_pos
+#### Relationship to B_pos
 
-The prior π and positional Bayes factor B_pos are **statistically independent** but use **consistent weighting**:
+The spurious rate λ and positional Bayes factor B_n are **independent but complementary**:
 
-| Component | Information Used | Physical Meaning |
-|-----------|-----------------|------------------|
-| **Prior π** | ρ (density), σ (errors) | Contamination probability in combined error region |
-| **B_pos** | ψ (separations), σ (errors) | Do positions agree within errors? |
+| Component | Uses | Measures |
+|-----------|------|----------|
+| **B_n** | Separations ψ, errors σ | Do these specific sources agree in position? |
+| **λ** | Densities ρ, errors σ, pixel area Ω | How likely is ANY chance alignment here? |
 
-Both use the same σ weighting scheme (1/σ²), ensuring mathematical consistency.
-
-**Example showing they work together**:
-
-For a group with X-ray (large error) + VHS (small error) + SPIES (medium error):
-- **Hypothesis A**: Sources 5" apart → B_pos ≈ 0.01 → rejected
-- **Hypothesis B**: Sources 0.3" apart → B_pos ≈ 10 → accepted
-
-**B_pos discriminates based on positional agreement**, while the prior sets baseline contamination risk using the **same combined uncertainty**.
+B_n asks "do these positions match?", while λ asks "could this happen by accident?"
 
 ---
 
@@ -526,33 +496,38 @@ B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2
 
 #### Model Comparison Framework
 
-We have competing hypotheses H₀, H₁, H₂, ... for each spatial group. Using Bayes' theorem:
+We have competing hypotheses H₀, H₁, H₂, ... for each spatial group. For each match hypothesis H_k, we compute dimensionless odds:
 
 ```
-P(Hₖ | Data) = P(Data | Hₖ) × P(Hₖ) / P(Data)
+odds_k = B_n_k × B_phot_k / λ_k
 ```
 
-#### Evidence Calculation
-
-The total evidence is:
-```
-P(Data) = ∑ᵢ P(Data | Hᵢ) × P(Hᵢ)
-```
-
-Assuming equal priors P(Hᵢ) = 1 and defining Bayes factors Bᵢ = P(Data | Hᵢ)/P(Data | H₀):
-
-```
-P(Data) = P(Data | H₀) × [1 + ∑ᵢ Bᵢ]
-```
+where B_n is the dimensionless position Bayes factor, B_phot is the photometric Bayes factor, and λ is the spurious association rate. All three are dimensionless, so odds_k is dimensionless.
 
 #### Final Posterior Formula
 
 ```
-P(H₀ | Data) = 1/(1 + ∑ᵢ Bᵢ)           # Null hypothesis
-P(Hₖ | Data) = Bₖ/(1 + ∑ᵢ Bᵢ)          # Match hypothesis k
+P(H₀ | Data) = 1 / (1 + ∑ᵢ odds_i)           # Null hypothesis (no matches)
+P(Hₖ | Data) = odds_k / (1 + ∑ᵢ odds_i)      # Match hypothesis k
 ```
 
-**Verification**: ∑ P(Hᵢ | Data) = 1 ✓
+**Verification**: P(H₀) + ∑ P(Hₖ) = (1 + ∑ odds_i) / (1 + ∑ odds_i) = 1 ✓
+
+**Key property**: Since all odds are dimensionless, the posteriors are proper probabilities between 0 and 1 for any number of catalogs n ≥ 2.
+
+#### Numerical Implementation
+
+In practice, odds can span many orders of magnitude. The log-sum-exp trick provides numerical stability:
+
+```
+log_evidence = log(1 + ∑ exp(log_odds_i))
+
+# Stable computation:
+max_log = max(log_odds_i)
+log_evidence = max_log + log(exp(-max_log) + ∑ exp(log_odds_i - max_log))
+
+log P(Hₖ) = log_odds_k - log_evidence
+```
 
 ---
 
@@ -678,78 +653,69 @@ def generate_all_hypotheses(spatial_group):
     return hypotheses
 ```
 
-### Bayes Factor Calculation
+### Odds Calculation
 
 #### Efficient Vectorized Implementation
 
 ```python
-def calculate_bayes_factors(hypotheses, config, photometric_distributions, pixel_densities):
+def calculate_odds(hypotheses, config, photometric_distributions, pixel_densities):
+    nside = config['healpix_nside']
+    omega = 4 * np.pi / (12 * nside**2)  # Pixel solid angle (sr)
     results = []
-    
+
     for hypothesis in hypotheses:
         sources = hypothesis['sources']
         n = len(sources)
-        
-        # Skip single-source "hypotheses"
+
         if n < 2:
             continue
-            
-        # 1. Positional Bayes Factor
-        weights = np.array([1.0/s['pos_error']**2 for s in sources])
-        separations = calculate_pairwise_separations(sources)
-        
-        # B&S 2008 formula in log space for numerical stability
-        log_B_pos = (n-1) * np.log(2)  # 2^(n-1)
-        log_B_pos += np.sum(np.log(weights)) - np.log(np.sum(weights))  # (∏wᵢ)/(∑wᵢ)
-        
-        # Exponential term: -∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2∑wᵢ
-        pairwise_sum = 0.0
-        for i in range(n):
-            for j in range(i+1, n):
-                pairwise_sum += weights[i] * weights[j] * separations[i,j]**2
-        
-        log_B_pos -= pairwise_sum / (2 * np.sum(weights))
-        B_pos = np.exp(log_B_pos)
-        
-        # Early termination for very low B_pos
-        if B_pos < config['min_bayes_factor_threshold']:
+
+        # 1. Positional Bayes Factor (in radians → sr^-(n-1) units)
+        sigmas_rad = np.array([np.radians(s['pos_error'] / 3600.0) for s in sources])
+        weights = 1.0 / sigmas_rad**2  # rad^-2
+
+        # Chi-squared (dimensionless — can use arcseconds)
+        chi_squared = compute_chi_squared(sources)
+
+        # B_pos in sr^-(n-1)
+        log_B_pos = (n-1) * np.log(2)
+        log_B_pos += 0.5 * (np.log(1/np.sum(weights)**2) - np.log(np.prod(sigmas_rad**4)))
+        log_B_pos -= 0.5 * chi_squared
+
+        # B_n = B_pos × [Ω/(4π)]^(n-1) → dimensionless
+        log_B_n = log_B_pos + (n-1) * np.log(omega / (4 * np.pi))
+
+        # Early termination
+        if np.exp(log_B_pos) < config['min_bayes_factor_threshold']:
             continue
-            
-        # 2. Photometric Bayes Factor  
-        B_phot = 1.0
-        for i in range(n):
-            for j in range(i+1, n):
-                cat_i, cat_j = sources[i]['catalog_id'], sources[j]['catalog_id']
-                mag_i, mag_j = sources[i]['magnitude'], sources[j]['magnitude']
-                
-                q_prob = evaluate_distribution(photometric_distributions['q'][(cat_i,cat_j)], (mag_i,mag_j))
-                n_prob = evaluate_distribution(photometric_distributions['n'][(cat_i,cat_j)], (mag_i,mag_j))
-                
-                if n_prob > 0:
-                    B_phot *= q_prob / n_prob
-        
-        # 3. Prior (Symmetric Formula)
+
+        # 2. Photometric Bayes Factor (dimensionless)
+        B_phot = calculate_photometric_bayes_factor(sources, photometric_distributions)
+
+        # 3. Spurious Rate λ = Ω × geo × ∏ρ (dimensionless)
+        sigma_rad_list = [np.radians(s['pos_error'] / 3600.0) for s in sources]
+        sum_sigma_sq = sum(s**2 for s in sigma_rad_list)
+        k = config['search_radius_multiplier']
+        geo = (np.pi * sum_sigma_sq * k**2)**(n-1) / factorial(n-1)
+
         pixel_id = sources[0]['pixel']
         densities = [pixel_densities[pixel_id][s['catalog_id']] for s in sources]
+        rho_product = np.prod(densities)
 
-        rho_product = np.prod(densities)  # Product of all catalog densities
-        omega = np.pi * (config['search_radius'] * np.pi/180/3600)**2  # Search area
-        omega_factor = (omega / (4 * np.pi))**(n-1)
+        lambda_spur = omega * geo * rho_product
 
-        # Symmetric prior: π = (∏ρᵢ)⁻¹ × (Ω/4π)^(n-1)
-        prior = omega_factor / rho_product
-        
-        # Total Bayes factor
-        B_total = B_pos * B_phot * prior
-        
+        # 4. Dimensionless odds = B_n × B_phot / λ
+        log_odds = log_B_n + np.log(max(B_phot, 1e-300)) - np.log(max(lambda_spur, 1e-300))
+        odds = np.exp(np.clip(log_odds, -700, 700))
+
         results.append({
             **hypothesis,
-            'B_pos': B_pos,
-            'B_phot': B_phot, 
-            'prior': prior,
-            'B_total': B_total
+            'B_pos': np.exp(log_B_pos),
+            'B_phot': B_phot,
+            'lambda_spur': lambda_spur,
+            'odds': odds  # Stored as B_total for posterior computation
         })
-    
+
     return results
 ```
 
@@ -760,12 +726,13 @@ Resolve conflicts where multiple hypotheses claim the same source:
 ```python
 def solve_global_assignment(all_hypotheses):
     # Calculate posterior probabilities within each group
+    # B_total stores dimensionless odds for each hypothesis
     groups = group_hypotheses_by_spatial_group(all_hypotheses)
-    
+
     for group_hypotheses in groups:
-        total_B = sum(h['B_total'] for h in group_hypotheses)
+        total_odds = sum(h['B_total'] for h in group_hypotheses)
         for h in group_hypotheses:
-            h['posterior_probability'] = h['B_total'] / (1 + total_B)
+            h['posterior_probability'] = h['B_total'] / (1 + total_odds)
     
     # Sort globally by posterior probability
     all_hypotheses.sort(key=lambda h: h['posterior_probability'], reverse=True)
@@ -877,45 +844,66 @@ Exponential term:
 B_pos = 4 × 0.19 × 2.7×10⁻⁴ = 2.1×10⁻⁴
 ```
 
-#### 4. Add Photometric and Prior Information
+#### 4. Compute Dimensionless B_n and Spurious Rate λ
 
-Assume:
-- B_phot = 2.5 for all X-ray/optical pairs (typical AGN colors)
-- B_phot = 1.8 for all X-ray/IR pairs  
-- B_phot = 3.2 for all optical/IR pairs
-- Prior π = 0.1 for 2-way matches, π = 0.01 for 3-way matches
+Using nside=512: Ω = 4π/(12×512²) = 3.99×10⁻⁶ sr
 
-#### 5. Calculate Total Bayes Factors
+For each hypothesis, B_n = B_pos × [Ω/(4π)]^(n-1):
+```
+H₁ (2-way): B_n = 0.47 × (3.18×10⁻⁷)¹ = 1.49×10⁻⁷
+H₂ (2-way): B_n = 0.40 × (3.18×10⁻⁷)¹ = 1.27×10⁻⁷
+H₃ (2-way): B_n = 1.60 × (3.18×10⁻⁷)¹ = 5.09×10⁻⁷
+H₄ (3-way): B_n = 2.1×10⁻⁴ × (3.18×10⁻⁷)² = 2.1×10⁻¹⁷
+```
+
+Spurious rates λ = Ω × geo × ∏ρ (depend on local density and positional errors):
+```
+Assume typical values:
+H₁: λ = 1.2×10⁻⁸     (X-ray × Optical densities)
+H₂: λ = 8.0×10⁻⁹     (X-ray × IR densities)
+H₃: λ = 5.0×10⁻⁸     (Optical × IR densities)
+H₄: λ = 3.0×10⁻¹⁸    (X-ray × Optical × IR densities)
+```
+
+#### 5. Add Photometric Evidence and Compute Odds
+
+Assume B_phot values: 2.5 (X-ray/Opt), 1.8 (X-ray/IR), 3.2 (Opt/IR)
 
 ```
-H₁: B_total = 0.47 × 2.5 × 0.1 = 0.12
-H₂: B_total = 0.40 × 1.8 × 0.1 = 0.07  
-H₃: B_total = 1.60 × 3.2 × 0.1 = 0.51
-H₄: B_total = 2.1×10⁻⁴ × (2.5×1.8×3.2) × 0.01 = 3.0×10⁻⁶
+odds = B_n × B_phot / λ
+
+H₁: odds = 1.49×10⁻⁷ × 2.5 / 1.2×10⁻⁸ = 31.0
+H₂: odds = 1.27×10⁻⁷ × 1.8 / 8.0×10⁻⁹ = 28.6
+H₃: odds = 5.09×10⁻⁷ × 3.2 / 5.0×10⁻⁸ = 32.6
+H₄: odds = 2.1×10⁻¹⁷ × (2.5×1.8×3.2) / 3.0×10⁻¹⁸ = 101
 ```
+
+All odds are dimensionless ✓
 
 #### 6. Calculate Posterior Probabilities
 
 ```
-Sum of Bayes factors = 0.12 + 0.07 + 0.51 + 0.003 = 0.70
+Sum of odds = 31.0 + 28.6 + 32.6 + 101 = 193.2
 
-P(H₀|data) = 1/(1 + 0.70) = 0.59  (59% chance no matches)
-P(H₁|data) = 0.12/(1 + 0.70) = 0.07  (7% chance X-ray↔Optical) 
-P(H₂|data) = 0.07/(1 + 0.70) = 0.04  (4% chance X-ray↔IR)
-P(H₃|data) = 0.51/(1 + 0.70) = 0.30  (30% chance Optical↔IR)
-P(H₄|data) = 0.003/(1 + 0.70) = 0.002  (0.2% chance 3-way match)
+P(H₀|data) = 1/(1 + 193.2) = 0.005  (0.5% chance no matches)
+P(H₁|data) = 31.0/(1 + 193.2) = 0.160  (16% chance X-ray↔Optical)
+P(H₂|data) = 28.6/(1 + 193.2) = 0.147  (15% chance X-ray↔IR)
+P(H₃|data) = 32.6/(1 + 193.2) = 0.168  (17% chance Optical↔IR)
+P(H₄|data) = 101/(1 + 193.2) = 0.520  (52% chance 3-way match)
 ```
+
+Verification: 0.005 + 0.160 + 0.147 + 0.168 + 0.520 = 1.0 ✓
 
 #### 7. Interpretation
 
-**Result**: The most likely scenario is **no matches** (59%), followed by **optical-IR matching** (30%). 
+**Result**: The most likely scenario is the **3-way match** (52%), followed by the individual 2-way pairings (15-17% each).
 
 **Why?**:
-- **X-ray position error is large** (2"), reducing positional evidence
-- **Optical-IR sources are well-measured** and reasonably close
-- **3-way match is penalized** by low prior and poor positional agreement
+- **3-way match has highest odds**: Although B_n is smallest, λ is also much smaller (three-way chance alignments are very rare), making the ratio favorable
+- **2-way matches compete**: Each has comparable odds, reflecting genuine positional proximity
+- **Null hypothesis is very unlikely** (0.5%): With three sources this close, at least some match is almost certain
 
-**Scientific conclusion**: This group likely contains one real optical-IR association and one unrelated X-ray source.
+**Scientific conclusion**: This group most likely contains a single astrophysical source detected in X-ray, optical, and infrared. The posteriors are proper probabilities that sum to 1.
 
 ---
 
@@ -929,13 +917,19 @@ Many hypotheses have extremely low Bayes factors. Implement thresholds:
 
 ```python
 if B_pos < min_threshold:
-    return {'B_total': B_pos}  # Skip expensive photometric calculation
-    
-if B_pos * prior < min_threshold:  
-    return {'B_total': B_pos * prior}  # Skip photometric calculation
-    
+    return {'B_total': 0.0}  # Skip — B_pos too small for meaningful odds
+
+# Compute dimensionless B_n and spurious rate
+B_n = B_pos * (omega / (4 * np.pi))**(n-1)
+lambda_spur = calculate_spurious_rate(sources, pixel_id, config, ...)
+odds_pos = B_n / lambda_spur
+
+if odds_pos / (odds_pos + 1.0) < posterior_threshold * 0.1:
+    return {'B_total': odds_pos}  # Even strong photometry won't help
+
 # Only compute expensive B_phot for promising hypotheses
 B_phot = calculate_photometric_bayes_factor(sources, distributions)
+odds = B_n * B_phot / lambda_spur
 ```
 
 #### Vectorized Distance Calculations
@@ -1256,15 +1250,15 @@ This guide has covered the complete theoretical foundation of Bayesian astronomi
 
 ### Mathematical Framework
 
-- **Positional Bayes Factor**: B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑wᵢwⱼψ²ᵢⱼ/2∑wᵢ)
-- **Photometric Bayes Factor**: B_phot = ∏[q(mᵢ,mⱼ)/n(mᵢ,mⱼ)]
-- **Budavári & Szalay Combined-Error Prior**: π = (Ω/4π)^(n-1) / ∏ρᵢ
-  - Uses combined positional uncertainty: σ_combined = (Σ 1/σᵢ²)^(-1/2)
-  - Combined search area: Ω = π × (k × σ_combined)²
-  - Ensures consistency with B_pos (both use same weighting)
-  - Scales properly for N-way matching (10+ catalogs)
+- **Positional Bayes Factor**: B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2) in sr^-(n-1)
+- **Dimensionless B_n**: B_n = B_pos × [Ω/(4π)]^(n-1) — dimensionless for all n
+- **Photometric Bayes Factor**: B_phot = ∏[q(mᵢ,mⱼ)/n(mᵢ,mⱼ)] — dimensionless
+- **Spurious Rate**: λ = Ω × geo × ∏ρᵢ — dimensionless
+  - geo = [π × Σσ² × k²]^(n-1) / (n-1)! — geometric search volume in sr^(n-1)
+  - Ω = 4π/(12 × nside²) — HEALPix pixel solid angle
   - References: Budavári & Szalay (2008), Pineau et al. (2017)
-- **Posterior Probability**: P(Hₖ|data) = Bₖ/(1 + ∑Bᵢ)
+- **Dimensionless Odds**: odds = B_n × B_phot / λ
+- **Posterior Probability**: P(Hₖ|data) = oddsₖ/(1 + ∑oddsᵢ) — proper probability in [0,1]
 
 ### Implementation Strategy
 
