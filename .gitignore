@@ -18,6 +18,8 @@ S82XL_matching_cats/
 test_catalogs/
 nway_test/
 cache/
+*.pkl
+joblib/
 
 # Data files
 *.parquet
