@@ -7,7 +7,7 @@ Usage: python lyra_main.py config.yaml
 
 import numpy as np
 import pandas as pd
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import Longitude, Latitude
 import astropy.units as u
 from astropy_healpix import HEALPix
 import yaml
@@ -21,6 +21,7 @@ import warnings
 from pathlib import Path
 from multiprocessing import cpu_count
 from itertools import combinations, product
+from math import factorial
 from collections import defaultdict
 from typing import List, Dict, Tuple, Optional
 from tqdm import tqdm
@@ -133,64 +134,6 @@ def precompute_separation_matrix(sources: List[Dict]) -> np.ndarray:
 
     return sep_matrix.astype(np.float32)
 
-
-def estimate_B_pos_fast(hypothesis_sources: List[Dict], 
-                        separation_matrix: np.ndarray = None,
-                        all_sources: List[Dict] = None) -> float:
-    """
-    Fast B_pos approximation for hypothesis pruning using max separation.
-    
-    Supports two modes:
-    - Matrix mode: Fast lookups using pre-computed separation_matrix
-    - Streaming mode: Direct calculation for large groups (no matrix)
-    """
-    if len(hypothesis_sources) < 2:
-        return 0.0
-
-    # Calculate average position error
-    avg_error = np.mean([s['pos_error'] for s in hypothesis_sources])
-    if avg_error <= 0:
-        return 0.0
-
-    # Find maximum separation (mode-dependent)
-    if separation_matrix is not None and all_sources is not None:
-        # MATRIX MODE: Fast O(k²) lookup
-        index_map = {(s['catalog_id'], s['source_id']): idx for idx, s in enumerate(all_sources)}
-        try:
-            indices = [index_map[(s['catalog_id'], s['source_id'])] for s in hypothesis_sources]
-        except KeyError:
-            return 0.0  # Source not found
-
-        # Find max separation from matrix
-        max_sep = 0.0
-        for i in range(len(indices)):
-            for j in range(i + 1, len(indices)):
-                max_sep = max(max_sep, separation_matrix[indices[i], indices[j]])
-    else:
-        # STREAMING MODE: Vectorized numpy calculation (no SkyCoord)
-        hs = hypothesis_sources
-        n_hs = len(hs)
-        ras_h = np.array([s['ra'] for s in hs], dtype=np.float64)
-        decs_h = np.array([s['dec'] for s in hs], dtype=np.float64)
-        ra_rad_h = np.radians(ras_h)
-        dec_rad_h = np.radians(decs_h)
-        cos_dec_h = np.cos(dec_rad_h)
-        sin_dec_h = np.sin(dec_rad_h)
-
-        max_sep = 0.0
-        for i in range(n_hs - 1):
-            dra = ra_rad_h[i+1:] - ra_rad_h[i]
-            num1 = cos_dec_h[i+1:] * np.sin(dra)
-            num2 = cos_dec_h[i] * sin_dec_h[i+1:] - sin_dec_h[i] * cos_dec_h[i+1:] * np.cos(dra)
-            denom = sin_dec_h[i] * sin_dec_h[i+1:] + cos_dec_h[i] * cos_dec_h[i+1:] * np.cos(dra)
-            seps = np.degrees(np.arctan2(np.sqrt(num1**2 + num2**2), denom)) * 3600.0
-            row_max = float(np.max(seps)) if len(seps) > 0 else 0.0
-            if row_max > max_sep:
-                max_sep = row_max
-
-    # Approximate B_pos using max separation
-    estimate = np.exp(-max_sep**2 / (2 * max(avg_error**2, 1e-10)))
-    return estimate
 
 def build_cartesian_coords(sources: List[Dict]) -> np.ndarray:
     """Convert RA/Dec to 3D Cartesian unit vectors for spatial indexing - VECTORIZED"""
@@ -610,11 +553,9 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
 
 def process_catalog(catalog: pd.DataFrame, nside: int, config: Dict, source_dtype: np.dtype) -> Dict[int, np.ndarray]:
     """Process a single catalog into HEALPix pixels with structured arrays"""
-    skycoord = SkyCoord(ra=catalog['ra'].values * u.deg,
-                        dec=catalog['dec'].values * u.deg, frame='icrs')
-
     healpix = HEALPix(nside=nside, order='ring', frame='icrs')
-    pixels = healpix.lonlat_to_healpix(skycoord.ra, skycoord.dec)
+    pixels = healpix.lonlat_to_healpix(Longitude(catalog['ra'].values, unit=u.deg),
+                                        Latitude(catalog['dec'].values, unit=u.deg))
 
     # Group sources by pixel efficiently
     pixel_groups = defaultdict(list)
@@ -1317,8 +1258,6 @@ def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
         - Budavári & Szalay (2008, ApJ, 679, 301)
         - Pineau et al. (2017, A&A, 597, A89, Eq. 74)
     """
-    from math import factorial
-
     if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
         return 1e-300
 
@@ -1422,8 +1361,10 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
         return 0.0
 
     # Step 1: Estimate true source position (weighted mean)
-    # Weighted mean is unit-independent (same result in arcsec or rad)
-    ra_true = np.sum(weights * ras) / sum_weights
+    # RA weighted mean uses cos²(dec) metric correction (RA degrees shrink toward poles)
+    cos2_dec = np.cos(np.radians(decs))**2
+    ra_eff_weights = weights * cos2_dec
+    ra_true = np.sum(ra_eff_weights * ras) / np.sum(ra_eff_weights)
     dec_true = np.sum(weights * decs) / sum_weights
 
     # Step 2: Calculate offsets from estimated true position
@@ -1510,7 +1451,7 @@ def calculate_photometric_bayes_factor(sources: List[Dict], config: Dict, photom
 
 
 def calculate_max_separation_streaming(sources: List[Dict]) -> float:
-    """Calculate max separation - vectorized numpy Vincenty implementation"""
+    """Calculate max separation using angular_separation() Vincenty implementation"""
     if len(sources) < 2:
         return 0.0
 
@@ -1518,19 +1459,10 @@ def calculate_max_separation_streaming(sources: List[Dict]) -> float:
     ras = np.array([s['ra'] for s in sources], dtype=np.float64)
     decs = np.array([s['dec'] for s in sources], dtype=np.float64)
 
-    ra_rad = np.radians(ras)
-    dec_rad = np.radians(decs)
-    cos_dec = np.cos(dec_rad)
-    sin_dec = np.sin(dec_rad)
-
     max_sep = 0.0
     for i in range(n - 1):
-        dra = ra_rad[i+1:] - ra_rad[i]
-        num1 = cos_dec[i+1:] * np.sin(dra)
-        num2 = cos_dec[i] * sin_dec[i+1:] - sin_dec[i] * cos_dec[i+1:] * np.cos(dra)
-        denom = sin_dec[i] * sin_dec[i+1:] + cos_dec[i] * cos_dec[i+1:] * np.cos(dra)
-        seps = np.degrees(np.arctan2(np.sqrt(num1**2 + num2**2), denom)) * 3600.0
-        row_max = float(np.max(seps)) if len(seps) > 0 else 0.0
+        seps = angular_separation(ras[i], decs[i], ras[i+1:], decs[i+1:])
+        row_max = float(np.max(np.atleast_1d(seps)))
         if row_max > max_sep:
             max_sep = row_max
 
@@ -1731,14 +1663,18 @@ def estimate_B_pos_for_hypothesis(sources: List[Dict]) -> float:
         return 0.0
 
     # Calculate weighted mean position
-    ra_mean = sum(w * s['ra'] for w, s in zip(weights, sources)) / sum_weights
+    # RA weighted mean uses cos²(dec) metric correction
+    cos2_decs = [np.cos(np.radians(s['dec']))**2 for s in sources]
+    ra_eff_weights = [w * c for w, c in zip(weights, cos2_decs)]
+    sum_ra_eff = max(sum(ra_eff_weights), 1e-10)
+    ra_mean = sum(wc * s['ra'] for wc, s in zip(ra_eff_weights, sources)) / sum_ra_eff
     dec_mean = sum(w * s['dec'] for w, s in zip(weights, sources)) / sum_weights
 
     # Calculate chi-squared: sum of weighted squared distances from mean
     chi_sq = 0.0
     for w, s in zip(weights, sources):
-        # Angular separation from weighted mean (small angle approx for speed)
-        d_ra = (s['ra'] - ra_mean) * np.cos(np.radians(dec_mean)) * 3600  # arcsec
+        # Angular separation from weighted mean — per-source cos(dec)
+        d_ra = (s['ra'] - ra_mean) * np.cos(np.radians(s['dec'])) * 3600  # arcsec
         d_dec = (s['dec'] - dec_mean) * 3600  # arcsec
         sep_sq = d_ra**2 + d_dec**2
         sigma = s.get('pos_error', 1.0)
@@ -1790,19 +1726,11 @@ def _estimate_B_pos_fast_cached(hypothesis_sources: List[Dict],
         n_hs = len(hs)
         ras_h = np.array([s['ra'] for s in hs], dtype=np.float64)
         decs_h = np.array([s['dec'] for s in hs], dtype=np.float64)
-        ra_rad_h = np.radians(ras_h)
-        dec_rad_h = np.radians(decs_h)
-        cos_dec_h = np.cos(dec_rad_h)
-        sin_dec_h = np.sin(dec_rad_h)
 
         max_sep = 0.0
         for i in range(n_hs - 1):
-            dra = ra_rad_h[i+1:] - ra_rad_h[i]
-            num1 = cos_dec_h[i+1:] * np.sin(dra)
-            num2 = cos_dec_h[i] * sin_dec_h[i+1:] - sin_dec_h[i] * cos_dec_h[i+1:] * np.cos(dra)
-            denom = sin_dec_h[i] * sin_dec_h[i+1:] + cos_dec_h[i] * cos_dec_h[i+1:] * np.cos(dra)
-            seps = np.degrees(np.arctan2(np.sqrt(num1**2 + num2**2), denom)) * 3600.0
-            row_max = float(np.max(seps)) if len(seps) > 0 else 0.0
+            seps = angular_separation(ras_h[i], decs_h[i], ras_h[i+1:], decs_h[i+1:])
+            row_max = float(np.max(np.atleast_1d(seps)))
             if row_max > max_sep:
                 max_sep = row_max
 
@@ -2349,7 +2277,7 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     """
 
     if len(sources) < 2:
-        return {'B_pos': 0.0, 'B_phot': 1.0, 'prior': 1.0, 'B_total': 0.0}
+        return {'B_pos': 0.0, 'B_phot': 1.0, 'prior': 1.0, 'B_total': 0.0, 'match_probability': 0.0}
 
     # BUG #3 FIX: Validate config in multiprocessing context
     if config is None:
@@ -2745,9 +2673,8 @@ def compute_n_distribution_from_random_pairs(catalogs: List[pd.DataFrame],
         cat1_coords = cat1_sources.iloc[cat1_indices][['ra', 'dec']].values
         cat2_coords = cat2_sources.iloc[cat2_indices][['ra', 'dec']].values
 
-        coord1 = SkyCoord(cat1_coords[:, 0]*u.deg, cat1_coords[:, 1]*u.deg, frame='icrs')
-        coord2 = SkyCoord(cat2_coords[:, 0]*u.deg, cat2_coords[:, 1]*u.deg, frame='icrs')
-        separations = coord1.separation(coord2).arcsecond
+        separations = angular_separation(cat1_coords[:, 0], cat1_coords[:, 1],
+                                         cat2_coords[:, 0], cat2_coords[:, 1])
 
         # Filter by minimum separation
         valid_mask = separations > min_separation
@@ -3312,7 +3239,10 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             dec_wmean = float(np.mean(decs))
             pos_error_wmean = float(np.mean(pos_errors))
         else:
-            ra_wmean = float(np.sum(weights * ras) / sum_weights)
+            # RA weighted mean uses cos²(dec) metric correction
+            cos2_dec = np.cos(np.radians(decs))**2
+            ra_eff_weights = weights * cos2_dec
+            ra_wmean = float(np.sum(ra_eff_weights * ras) / np.sum(ra_eff_weights))
             dec_wmean = float(np.sum(weights * decs) / sum_weights)
             pos_error_wmean = float(1.0 / np.sqrt(sum_weights))
 
@@ -3348,9 +3278,9 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'origin': json.dumps(origin),
         }
 
-        # Build source lookup by catalog_id
-        source_by_cat = {s['catalog_id']: s for s in sources}
-        pos_errors_dict = {s['catalog_id']: s['pos_error'] for s in sources}
+        # Build source lookup by catalog_id (normalize to int for consistent key types)
+        source_by_cat = {int(s['catalog_id']): s for s in sources}
+        pos_errors_dict = {int(s['catalog_id']): s['pos_error'] for s in sources}
 
         # Process output columns - consolidate same-name columns as JSON arrays
         for col_name, cat_ids_with_col in col_to_catalogs.items():

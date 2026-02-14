@@ -1,5 +1,58 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-13 - cos(dec) Metric Correction (Astrophysics Validator)
+
+### Overview
+Applied proper spherical metric cos²(dec) correction to weighted mean RA calculations and per-source cos(dec) to chi-squared. Effect: 1 marginal match changed (70,598 → 70,597). Scientifically more rigorous for sources at high declination.
+
+### Weighted mean RA with cos²(dec) metric — 3 functions
+The weighted mean of RA that minimizes angular distance on the sphere uses effective weights `w_i × cos²(dec_i)` (because RA degrees shrink toward the poles):
+- `calculate_pineau_position_likelihood()` (line ~1365): Added `cos2_dec = cos²(decs)` and `ra_eff_weights = weights * cos2_dec`
+- `estimate_B_pos_for_hypothesis()` (line ~1664): Same cos²(dec) correction
+- `create_unified_catalog()` (line ~3236): Same cos²(dec) correction for output positions
+
+### Per-source cos(dec) in chi-squared — `estimate_B_pos_for_hypothesis()`
+- Changed `cos(dec_mean)` → `cos(s['dec'])` per source (line ~1671)
+- Matches the approach already used in `calculate_pineau_position_likelihood()` (line 1369)
+
+---
+
+## 2026-02-13 - Round 2 Code Review Fixes
+
+### Overview
+Applied fixes from second comprehensive 4-agent code review. All results verified identical (66,021 groups, 70,598 matches, 281,251 objects, 1m09s runtime).
+
+### Bug Fix: catalog_id type normalization in `create_unified_catalog()`
+- **Bug**: `source_by_cat` dict keys used raw `catalog_id` from source dicts (numpy.int64), but lookups used Python int from `col_to_catalogs`. Type mismatch caused silent key misses → missing column values in output.
+- **Fix**: Normalize keys with `int()`: `{int(s['catalog_id']): s for s in sources}`
+
+### P1: SkyCoord → angular_separation() in `compute_n_distribution_from_random_pairs()`
+- Replaced `SkyCoord.separation()` with `angular_separation()` for random pair distance computation
+- Eliminates last remaining SkyCoord usage in hot paths (100-500x per batch)
+
+### A1: Removed dead `estimate_B_pos_fast()` function (lines 137-194)
+- Superseded by `_estimate_B_pos_fast_cached()` which takes pre-built `index_map`
+- ~58 lines of dead code removed
+
+### A3: Consolidated inline Vincenty → `angular_separation()` calls
+- `calculate_max_separation_streaming()`: Replaced 12-line inline Vincenty with `angular_separation()` call
+- `_estimate_B_pos_fast_cached()` streaming branch: Same replacement
+- Single canonical implementation now used everywhere
+
+### A4: Removed SkyCoord from `process_catalog()`
+- Replaced `SkyCoord(ra, dec)` → `Longitude(ra)` + `Latitude(dec)` for `healpix.lonlat_to_healpix()`
+- Removed `SkyCoord` import entirely; replaced with `Longitude, Latitude` from `astropy.coordinates`
+
+### A6: Fixed inconsistent return dict in `calculate_budavari_bayes_factor_streaming()`
+- Early return for `len(sources) < 2` was missing `match_probability` key
+- Added `'match_probability': 0.0` to match the normal return path
+
+### A7: Moved `from math import factorial` to top-level imports
+- Was imported inline inside `calculate_spurious_rate()` on every call
+- Moved to line 24 with other stdlib imports
+
+---
+
 ## 2026-02-13 - Bug Fix + Performance Optimizations (Review-Driven)
 
 ### Overview
