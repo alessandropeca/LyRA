@@ -111,7 +111,6 @@ angular_resolutions: [15, 1, 2]
 ## Documentation
 
 - **`THEORY_GUIDE.md`** - Complete mathematical framework with derivations and worked examples
-- **`CLAUDE.md`** - Implementation notes, architecture details, and change history
 - **`changes_log.md`** - Detailed log of all code modifications
 
 ## License

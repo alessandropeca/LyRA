@@ -157,8 +157,6 @@ Removed the `matching_method` configuration option that allowed switching betwee
 - **Updated**: Removed `matching_method` from Configuration Options table
 - **Updated**: Scientific Background section clarifies Pineau for position likelihood
 
-**File:** `CLAUDE.md`
-- **Updated**: Method Switch section now notes the simplification
 
 ### Archived Budavári Code (for reference)
 
@@ -380,7 +378,6 @@ Found 250,632 matches across 3 catalogs
 ### Files Modified
 - `lyra_main.py`: +365 lines (config validation, helper functions, main algorithm, wrapper)
 - `config.yaml`: +15 lines (6 new parameters)
-- `CLAUDE.md`: Updated with implementation details
 - `changes_log.md`: This entry
 - `README.md`: To be updated
 - `THEORY_GUIDE.md`: To be updated
@@ -401,7 +398,7 @@ Found 250,632 matches across 3 catalogs
 1. ✅ JSON output precision fix (5 decimal places)
 2. ✅ Source completeness validation (351,992 in → 351,992 out)
 3. ✅ Input catalog duplicate detection & removal
-4. ✅ Updated all documentation (CLAUDE.md, README.md, changes_log.md)
+4. ✅ Updated all documentation (README.md, changes_log.md)
 5. ✅ Hierarchical matching design reviewed by 4 agents
    - **Conclusion**: NOT recommended for implementation
    - Current K-NN approach already achieves O(N × k²) scalability
@@ -593,7 +590,6 @@ Stage 4: Final consolidation
 ### Files Modified
 - `lyra_main.py`: Applied 5 critical bug fixes
 - `changes_log.md`: This entry
-- `CLAUDE.md`: Updated with bug fixes and hierarchical matching documentation
 
 ### Agent Review Summary
 All four specialized agents validated the code:
@@ -1537,7 +1533,7 @@ VHS precision dominates → much smaller search area → reasonable prior for 3-
 
 **Location**: `lyra_main.py` lines 1029-1108
 
-**Replace** the `calculate_source_density_prior()` function with the combined-error implementation provided in CLAUDE.md.
+**Replace** the `calculate_source_density_prior()` function with the combined-error implementation.
 
 ### Literature Support
 
@@ -1548,15 +1544,14 @@ VHS precision dominates → much smaller search area → reasonable prior for 3-
 
 ### Documentation Updated
 
-1. **CLAUDE.md**: Added critical issue section with formula and code fix
-2. **THEORY_GUIDE.md**: Updated Prior section with correct formula and derivation
-3. **changes_log.md**: This entry
+1. **THEORY_GUIDE.md**: Updated Prior section with correct formula and derivation
+2. **changes_log.md**: This entry
 
 ### Status
 
 - **Analysis**: ✅ Complete - root cause identified
 - **Solution**: ✅ Designed - code provided to user
-- **Documentation**: ✅ Updated - CLAUDE.md, THEORY_GUIDE.md, README.md, changes_log.md
+- **Documentation**: ✅ Updated - THEORY_GUIDE.md, README.md, changes_log.md
 - **Implementation**: ⏳ Pending user implementation in lyra_main.py lines 1029-1108
 - **Testing**: ⏳ Pending - verify 3-way matches now work properly
 
@@ -1843,9 +1838,8 @@ separation_matrix_threshold: 1000
 2. **lyra_main.py**:
    - Line ~224: Added default value in config loading
    - Line 1256: Changed hardcoded 50 to configurable threshold
-3. **claude.md**: Updated system status and documentation
-4. **DEBUGGING_SUMMARY.md**: Added 2025-10-01 update section
-5. **README.md**: Updated line counts and added parameter documentation (pending)
+3. **DEBUGGING_SUMMARY.md**: Added 2025-10-01 update section
+4. **README.md**: Updated line counts and added parameter documentation (pending)
 
 ### Current System State
 - **File size**: 2,533 lines in lyra_main.py
@@ -2012,7 +2006,7 @@ hierarchical_matching: true        # Multi-stage matching for 10+ catalogs
 - **Parallel processing**: Independent pixel computation enables massive scalability
 
 ### Files Modified
-- **Documentation updates**: changes_log.md, CLAUDE.md, README.md
+- **Documentation updates**: changes_log.md, README.md
 - **Analysis completed**: Comprehensive architectural review documented
 - **Recommendations provided**: Specific optimization strategies for full-sky systems
 
@@ -2351,7 +2345,6 @@ all_hypotheses = generate_all_match_hypotheses(
 - **config.yaml**: Added 4 new parameters for adaptive hypothesis generation
 
 **Documentation**:
-- **CLAUDE.md**: Updated with implementation details and system status
 - **README.md**: Updated Features, Configuration, and Mathematical Framework sections
 - **changes_log.md**: This entry documenting all changes
 - **DEBUGGING_SUMMARY.md**: To be updated (next)
