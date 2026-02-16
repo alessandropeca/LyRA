@@ -1,5 +1,17 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-16 - Output Precision: 5 → 6 Decimal Places
+
+### Overview
+Increased rounding precision in all output data from 5 to 6 decimal places. For RA/Dec in degrees, 6 decimals corresponds to ~3.6 mas precision (vs ~36 mas at 5 decimals).
+
+### Changes
+- `round_for_json()` default parameter: `decimals=5` → `decimals=6`
+- `create_unified_catalog()`: All `round(..., 5)` calls changed to `round(..., 6)` (4 locations: averaged columns, unmatched RA/Dec, unmatched column values and averages)
+- Updated associated comments
+
+---
+
 ## 2026-02-13 - cos(dec) Metric Correction (Astrophysics Validator)
 
 ### Overview

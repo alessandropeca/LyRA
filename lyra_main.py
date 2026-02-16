@@ -2971,14 +2971,14 @@ def save_photometric_plots(photometric_distributions: Dict, diag_dir: Path, conf
 
 # ================== OUTPUT GENERATION ==================
 
-def round_for_json(values: List, decimals: int = 5) -> List:
+def round_for_json(values: List, decimals: int = 6) -> List:
     """
     Round numeric values for JSON serialization to save space.
     Preserves None values as None (will become null in JSON).
 
     Args:
         values: List of values (floats, ints, or None)
-        decimals: Number of decimal places to round to (default: 5)
+        decimals: Number of decimal places to round to (default: 6)
 
     Returns:
         List with floats rounded to specified decimals
@@ -3317,7 +3317,7 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
                         errors.append(None)
 
             if value_origins:
-                # Store as JSON array (round floats to 5 decimals)
+                # Store as JSON array (round floats to 6 decimals)
                 row[col_name] = json.dumps(round_for_json(values))
                 row[f'{col_name}_origin'] = json.dumps(value_origins)
 
@@ -3334,8 +3334,8 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
                         averaging_fallback, catalog_weights, pos_errors_dict,
                         is_magnitude=is_magnitude
                     )
-                    # Round to 5 decimals for consistency
-                    row[f'{col_name}_avg'] = round(avg_value, 5) if avg_value is not None else None
+                    # Round to 6 decimals for consistency
+                    row[f'{col_name}_avg'] = round(avg_value, 6) if avg_value is not None else None
                 else:
                     row[f'{col_name}_avg'] = None
 
@@ -3358,8 +3358,8 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'ra': float(source['ra']),
             'dec': float(source['dec']),
             'pos_error': float(source['pos_error']),
-            'ra_all': json.dumps([round(float(source['ra']), 5)]),
-            'dec_all': json.dumps([round(float(source['dec']), 5)]),
+            'ra_all': json.dumps([round(float(source['ra']), 6)]),
+            'dec_all': json.dumps([round(float(source['dec']), 6)]),
             'n_catalogs': 1,
             'max_separation_arcsec': 0.0,
             'bayes_factor': None,
@@ -3379,9 +3379,9 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             if cat_id in cat_ids_with_col:
                 val = source.get(col_name)
                 if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    row[col_name] = json.dumps([round(float(val), 5)])
+                    row[col_name] = json.dumps([round(float(val), 6)])
                     row[f'{col_name}_origin'] = json.dumps([cat_id])
-                    row[f'{col_name}_avg'] = round(float(val), 5)
+                    row[f'{col_name}_avg'] = round(float(val), 6)
 
         unified_rows.append(row)
 
