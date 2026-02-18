@@ -28,6 +28,7 @@ from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor
 import random
 import traceback
+import select
 from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -320,6 +321,10 @@ def display_detailed_config(config: Dict) -> bool:
     print(f"  • Min Bayes factor threshold: {config['min_bayes_factor_threshold']}")
 
     # Magnitude averaging settings
+    print(f"\nMAGNITUDE/FLUX COLUMNS (per catalog):")
+    for i, mag_cols in enumerate(config.get('magnitude_columns', [])):
+        cat_name = os.path.basename(config['catalog_files'][i]) if i < len(config['catalog_files']) else f"Catalog {i+1}"
+        print(f"  Catalog {i+1} ({cat_name}): {mag_cols}")
     print(f"\nMAGNITUDE/FLUX AVERAGING:")
     print(f"  • Weighting fallback: {config.get('averaging_fallback', 'equal')}")
     if config.get('averaging_fallback') == 'catalog_weights':
@@ -344,7 +349,17 @@ def display_detailed_config(config: Dict) -> bool:
     print(f"  • Export CSV: {config.get('export_csv', True)}")
     print(f"{'='*70}")
 
-    response = input("\nProceed with these settings? (Y/n): ").strip().lower()
+    timeout = config.get('auto_accept_timeout', 0)
+    if timeout > 0:
+        print(f"\nProceed with these settings? (Y/n) [auto-accept in {timeout}s]: ", end='', flush=True)
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if ready:
+            response = sys.stdin.readline().strip().lower()
+        else:
+            print("Y (auto-accepted)")
+            response = 'y'
+    else:
+        response = input("\nProceed with these settings? (Y/n): ").strip().lower()
     return response in ['y', 'yes', '']
 
 

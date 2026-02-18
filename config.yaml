@@ -116,3 +116,8 @@ min_B_pos_improvement: 1.1
 
 # Reproducibility
 random_seed: 42
+
+# Auto-accept timeout (seconds) for the "Proceed with these settings?" prompt
+# If no input is received within this time, automatically accepts (default: Y)
+# Set to 0 to disable (wait forever for user input)
+auto_accept_timeout: 30
