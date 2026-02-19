@@ -1076,17 +1076,24 @@ def create_all_spatial_groups(healpix_surface: Dict[int, np.ndarray], config: Di
                     all_groups.append(group_sources)  # Just append the sources list
     
     else: # Parallel processing
-        pixel_tasks = [(pixel_id, pixel_sources_array, config, healpix_surface) 
-                       for pixel_id, pixel_sources_array in healpix_surface.items()]
+        # Pre-compute boundary buffers serially so workers carry no shared state.
+        # This avoids pickling healpix_surface into every task (or into every worker),
+        # and works correctly on both Linux (fork) and macOS (spawn).
+        pixel_tasks = []
+        for pixel_id, pixel_sources_array in tqdm(healpix_surface.items(),
+                                                   desc="Pre-computing boundary buffers"):
+            extended_sources = get_pixel_with_boundary_buffer(
+                pixel_id, pixel_sources_array, healpix_surface, config)
+            pixel_tasks.append((pixel_id, pixel_sources_array, extended_sources, config))
 
+        chunksize = max(1, len(pixel_tasks) // (config['n_cpus'] * 16))
         with ProcessPoolExecutor(max_workers=config['n_cpus']) as executor:
-            results = list(tqdm(
-                executor.map(process_pixel_with_spatial_indexing, pixel_tasks),
+            for pixel_groups in tqdm(
+                executor.map(process_pixel_with_spatial_indexing, pixel_tasks,
+                             chunksize=chunksize),
                 total=len(pixel_tasks),
                 desc="Processing HEALPix pixels (parallel)"
-            ))
-
-            for pixel_groups in results:
+            ):
                 all_groups.extend(pixel_groups)
 
     return all_groups
@@ -1094,13 +1101,10 @@ def create_all_spatial_groups(healpix_surface: Dict[int, np.ndarray], config: Di
 
 def process_pixel_with_spatial_indexing(args):
     """Process single HEALPix pixel using spatial indexing with boundary buffers"""
-    pixel_id, pixel_sources_array, config, healpix_surface = args
+    pixel_id, pixel_sources_array, extended_sources, config = args
 
     # Convert structured array to dict list for spatial grouping
     pixel_sources = structured_array_to_dict_list(pixel_sources_array)
-
-    # Add boundary buffer sources
-    extended_sources = get_pixel_with_boundary_buffer(pixel_id, pixel_sources_array, healpix_surface, config)
 
     # Form groups with buffer sources
     pixel_dict = {pixel_id: extended_sources}

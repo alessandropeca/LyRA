@@ -1,5 +1,51 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-19 - Parallelism Fix: Pre-computed Boundary Buffers (Option C)
+
+### Overview
+Fixed step 4 (`create_all_spatial_groups`) using all requested CPU cores. The original code
+included the full `healpix_surface` dict in every task tuple, causing each worker to unpickle
+a fresh copy (several GB) per task. With 32 requested workers and ~23 GB available RAM, the OS
+capped concurrency at ~3 workers. On the production server this resulted in 744K tasks at 15s/it
+— effectively never finishing.
+
+### Root Cause
+`pixel_tasks = [(pixel_id, pixel_sources_array, config, healpix_surface) ...]`
+`healpix_surface` (2.3M pixels of structured numpy arrays) was packed into every task and
+unpickled by every worker on every task it received.
+
+### Fix: Option C — Pre-compute boundary buffers before parallel dispatch
+Workers now receive zero shared state. `healpix_surface` stays in the main process only.
+
+**`create_all_spatial_groups()`** parallel branch:
+- Added serial pre-computation loop: calls `get_pixel_with_boundary_buffer()` for each pixel
+  before the executor starts, storing results in `extended_sources` per task
+- Task tuples changed from `(pixel_id, pixel_sources_array, config, healpix_surface)` to
+  `(pixel_id, pixel_sources_array, extended_sources, config)` — no `healpix_surface`
+- Added `chunksize = max(1, len(pixel_tasks) // (n_cpus * 16))` to `executor.map()` to reduce
+  IPC overhead (~100x fewer queue submissions for 744K tasks)
+- Removed `list()` wrapper — results stream directly into `all_groups.extend()`, avoiding a
+  memory spike from holding all results simultaneously
+
+**`process_pixel_with_spatial_indexing()`**:
+- Args changed: `(pixel_id, pixel_sources_array, extended_sources, config)` — no `healpix_surface`
+- `get_pixel_with_boundary_buffer()` call removed — uses pre-computed `extended_sources` directly
+
+### Why Option C over Option A (worker initializer)
+Option A (global + initializer) still pickles `healpix_surface` once per worker at startup.
+On macOS (`spawn`) and on RAM-constrained Linux machines, `n_cpus × healpix_surface_size` must
+fit in available RAM. Option C requires only one copy (in the main process) regardless of
+`n_cpus`, and works identically on Linux (`fork`) and macOS (`spawn`).
+
+### Results verified identical (S82 test dataset)
+- Spatial groups: 66,021 ✅
+- Matches: 70,598 ✅
+- Total output objects: 281,251 ✅
+- Runtime: 2m00s (serial buffer pre-computation dominates on small datasets;
+  parallel step now completes in 3s instead of being RAM-bottlenecked)
+
+---
+
 ## 2026-02-16 - Output Precision: 5 → 6 Decimal Places
 
 ### Overview
