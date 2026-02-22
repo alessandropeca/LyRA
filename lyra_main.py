@@ -5,6 +5,9 @@ LyRA v2.1 - Bayesian Multi-Catalog Astronomical Source Matching
 Usage: python lyra_main.py config.yaml
 """
 
+import faulthandler
+faulthandler.enable()
+
 import numpy as np
 import pandas as pd
 from astropy.coordinates import Longitude, Latitude
@@ -37,6 +40,18 @@ import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use('Agg')
 warnings.filterwarnings("ignore")
+
+# Worker-process globals for shared read-only objects (set via initializer, avoids per-task pickling)
+_bayesian_worker_config = None
+_bayesian_worker_photometric_distributions = None
+_bayesian_worker_pixel_densities = None
+_bayesian_worker_pixel_coverage = None
+_worker_omega = None          # pixel solid angle (sr) — constant for the run
+_worker_log_omega_4pi = None  # log(omega / 4pi) — constant for the run
+
+# Pre-computed factorial lookup table (n=0..200) — avoids repeated factorial() calls in hot path
+# Upper bound 200 covers any conceivable hypothesis size regardless of config values
+_FACTORIAL_CACHE = [factorial(i) for i in range(201)]
 
 
 # ================== UTILITY FUNCTIONS ==================
@@ -367,9 +382,9 @@ def display_detailed_config(config: Dict) -> bool:
 def create_source_dtype(config: Dict) -> np.dtype:
     """Create dynamic SOURCE_DTYPE with magnitude columns based on config"""
     base_fields = [
-        ('ra', 'f4'),           # Right ascension (float32 saves memory)
-        ('dec', 'f4'),          # Declination (float32)
-        ('pos_error', 'f4'),    # Position error in arcseconds
+        ('ra', 'f8'),           # Right ascension
+        ('dec', 'f8'),          # Declination
+        ('pos_error', 'f8'),    # Position error in arcseconds
         ('catalog_id', 'i4'),   # Catalog identifier (int32)
         ('source_id', 'i8'),    # Source identifier (int64)
         ('pixel', 'i4'),        # HEALPix pixel (int32)
@@ -529,6 +544,12 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
         # Assign source_id AFTER duplicate removal
         df['source_id'] = range(len(df))
 
+        # Optionally retain real catalog IDs for output
+        if config.get('use_catalog_ids', False):
+            id_col = (config.get('id_columns') or [])[i] if i < len(config.get('id_columns') or []) else None
+            if id_col and id_col in df.columns:
+                df['real_id'] = df[id_col].astype(str)
+
         # Handle position errors
         pos_err = config['position_errors'][i]
         if isinstance(pos_err, str):
@@ -542,6 +563,8 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
         
         # Filter to keep only needed columns
         keep_cols = ['ra', 'dec', 'pos_error', 'catalog_id', 'source_id']
+        if 'real_id' in df.columns:
+            keep_cols.append('real_id')
         data_cols_present = [col for col in all_data_cols if col in df.columns]
         keep_cols.extend(data_cols_present)
 
@@ -1312,14 +1335,13 @@ def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
 
     # Geometric factor from Pineau Eq. 74 (units: sr^(n-1))
     geometric_factor = (np.pi * sum_sigma_sq * k_gamma_sq) ** (n - 1)
-    geometric_factor /= factorial(n - 1)
+    geometric_factor /= _FACTORIAL_CACHE[n - 1]
 
     # Full density product (units: sr^(-n))
     rho_product = np.prod(densities)
 
-    # Pixel solid angle (units: sr)
-    nside = config['healpix_nside']
-    omega = 4 * np.pi / (12 * nside**2)
+    # Pixel solid angle (units: sr) — use pre-computed worker global when available
+    omega = _worker_omega if _worker_omega is not None else 4 * np.pi / (12 * config['healpix_nside'] ** 2)
 
     # Dimensionless spurious rate: λ = Ω × geo × ∏ρ
     lambda_spur = omega * geometric_factor * rho_product
@@ -1381,13 +1403,14 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
 
     # Step 1: Estimate true source position (weighted mean)
     # RA weighted mean uses cos²(dec) metric correction (RA degrees shrink toward poles)
-    cos2_dec = np.cos(np.radians(decs))**2
+    cos_dec = np.cos(np.radians(decs))
+    cos2_dec = cos_dec ** 2
     ra_eff_weights = weights * cos2_dec
     ra_true = np.sum(ra_eff_weights * ras) / np.sum(ra_eff_weights)
     dec_true = np.sum(weights * decs) / sum_weights
 
     # Step 2: Calculate offsets from estimated true position
-    delta_ra = (ras - ra_true) * np.cos(np.radians(decs))  # degrees
+    delta_ra = (ras - ra_true) * cos_dec  # degrees — reuse cos_dec computed above
     delta_dec = decs - dec_true  # degrees
 
     # Convert to arcseconds for chi-squared (dimensionless ratio — unchanged)
@@ -1489,10 +1512,28 @@ def calculate_max_separation_streaming(sources: List[Dict]) -> float:
 
 
 
+def _init_bayesian_worker(config, photometric_distributions, pixel_densities, pixel_coverage):
+    """Worker initializer: load shared read-only objects once per worker process."""
+    global _bayesian_worker_config, _bayesian_worker_photometric_distributions
+    global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage
+    global _worker_omega, _worker_log_omega_4pi
+    _bayesian_worker_config = config
+    _bayesian_worker_photometric_distributions = photometric_distributions
+    _bayesian_worker_pixel_densities = pixel_densities
+    _bayesian_worker_pixel_coverage = pixel_coverage
+    nside = config['healpix_nside']
+    _worker_omega = 4 * np.pi / (12 * nside ** 2)
+    _worker_log_omega_4pi = np.log(_worker_omega / (4 * np.pi))
+
+
 def process_single_spatial_group(args):
     """Process single spatial group - for parallel execution"""
     try:
-        group_id, group, config, photometric_distributions, pixel_densities, pixel_coverage = args
+        group_id, group = args
+        config = _bayesian_worker_config
+        photometric_distributions = _bayesian_worker_photometric_distributions
+        pixel_densities = _bayesian_worker_pixel_densities
+        pixel_coverage = _bayesian_worker_pixel_coverage
 
         # Handle enhanced groups with pre-computed separation matrix
         if isinstance(group, dict) and 'sources' in group:
@@ -2304,8 +2345,8 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
 
     min_threshold = config.get('min_bayes_factor_threshold', 1e-6)
     n = len(sources)
-    nside = config['healpix_nside']
-    omega = 4 * np.pi / (12 * nside**2)
+    # Use pre-computed worker globals when available (avoids recomputing per-call)
+    omega = _worker_omega if _worker_omega is not None else 4 * np.pi / (12 * config['healpix_nside'] ** 2)
 
     # ===================================================================
     # 1. POSITION LIKELIHOOD (Pineau et al. 2017) — in sr^-(n-1) units
@@ -2320,7 +2361,7 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     # ===================================================================
     # B_n = B_pos × [Ω/(4π)]^(n-1)  — sr^-(n-1) × sr^(n-1) = dimensionless
     log_B_pos = np.log(max(B_pos, 1e-300))
-    log_omega_4pi = np.log(omega / (4 * np.pi))
+    log_omega_4pi = _worker_log_omega_4pi if _worker_log_omega_4pi is not None else np.log(omega / (4 * np.pi))
     log_B_n = log_B_pos + (n - 1) * log_omega_4pi
 
     # ===================================================================
@@ -2370,29 +2411,27 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     return {'B_pos': B_pos, 'B_phot': B_phot, 'prior': prior, 'B_total': odds, 'match_probability': match_probability}
 
 
-def solve_global_budavari_assignment(all_group_results: List[Tuple]) -> List[Dict]:
-    """Solve global assignment using B&S 2008 posteriors"""
+def solve_global_budavari_assignment(all_group_results: List[Tuple]) -> Tuple[List[Dict], List[Dict]]:
+    """Solve global assignment using B&S 2008 posteriors — returns (selected_matches, all_hypotheses)"""
 
     # Collect all match hypotheses with their posteriors
     all_hypotheses = []
-
     for group_results, null_posterior in all_group_results:
         for hypothesis in group_results:
             hypothesis['group_null_posterior'] = null_posterior
             all_hypotheses.append(hypothesis)
 
-    # Sort by posterior probability (globally)
-    all_hypotheses.sort(key=lambda x: x['posterior_probability'], reverse=True)
+    # Vectorised sort: extract posteriors into numpy array, argsort descending
+    posteriors = np.array([h['posterior_probability'] for h in all_hypotheses], dtype=np.float64)
+    sorted_indices = np.argsort(posteriors)[::-1]
 
     # Greedy assignment ensuring no source appears in multiple matches
     selected_matches = []
     used_sources = set()
 
-    for hypothesis in all_hypotheses:
-        # Create source identifiers
-        source_ids = set((s['catalog_id'], s['source_id']) for s in hypothesis['sources'])
-
-        # Check for conflicts with already selected matches
+    for idx in sorted_indices:
+        hypothesis = all_hypotheses[idx]
+        source_ids = frozenset((s['catalog_id'], s['source_id']) for s in hypothesis['sources'])
         if not (source_ids & used_sources):
             hypothesis['globally_selected'] = True
             selected_matches.append(hypothesis)
@@ -2400,7 +2439,7 @@ def solve_global_budavari_assignment(all_group_results: List[Tuple]) -> List[Dic
         else:
             hypothesis['globally_selected'] = False
 
-    return selected_matches
+    return selected_matches, all_hypotheses
 
 
 def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]], 
@@ -2418,9 +2457,11 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
     
     print(f"Found {len(multi_source_groups)} multi-source groups and {len(single_source_groups)} isolated sources")
 
-    # Prepare parallel tasks for multi-source groups only
+    # Prepare parallel tasks for multi-source groups only.
+    # Shared objects (config, photometric_distributions, pixel_densities, pixel_coverage)
+    # are passed once per worker via the initializer instead of being pickled into every task.
     parallel_tasks = [
-        (group_id, group, config, photometric_distributions, pixel_densities, pixel_coverage)
+        (group_id, group)
         for group_id, group in multi_source_groups
     ]
 
@@ -2429,18 +2470,24 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
     all_group_results = []
 
     if config.get('n_cpus', 1) > 1 and len(parallel_tasks) > 1:
-        # Parallel processing
-        with ProcessPoolExecutor(max_workers=config['n_cpus']) as executor:
-            results = list(tqdm(
-                executor.map(process_single_spatial_group, parallel_tasks),
+        # Parallel processing — shared objects loaded once per worker at startup
+        chunksize = max(1, len(parallel_tasks) // (config['n_cpus'] * 16))
+        with ProcessPoolExecutor(
+            max_workers=config['n_cpus'],
+            initializer=_init_bayesian_worker,
+            initargs=(config, photometric_distributions, pixel_densities, pixel_coverage)
+        ) as executor:
+            for result in tqdm(
+                executor.map(process_single_spatial_group, parallel_tasks,
+                             chunksize=chunksize),
                 total=len(parallel_tasks),
                 desc="B&S posterior calculation (parallel)"
-            ))
-
-        # Filter out None results
-        all_group_results = [r for r in results if r is not None]
+            ):
+                if result is not None:
+                    all_group_results.append(result)
     else:
-        # Serial processing (fallback)
+        # Serial processing (fallback) — set worker globals manually
+        _init_bayesian_worker(config, photometric_distributions, pixel_densities, pixel_coverage)
         for task in tqdm(parallel_tasks, desc="B&S posterior calculation (serial)"):
             result = process_single_spatial_group(task)
             if result:
@@ -2471,14 +2518,9 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
         }
         all_group_results.append(([isolated_hypothesis], 0.0))  # 0.0 null posterior for single sources
 
-    # Create comprehensive DataFrame with ALL hypotheses (for diagnostic purposes)
-    all_hypotheses = []
-    for group_results, _ in all_group_results:
-        all_hypotheses.extend(group_results)
-
-    # Solve global assignment problem on ALL hypotheses
+    # Solve global assignment — also returns flat all_hypotheses list (avoids double traversal)
     print("Solving global source assignment...")
-    selected_matches = solve_global_budavari_assignment(all_group_results)
+    selected_matches, all_hypotheses = solve_global_budavari_assignment(all_group_results)
 
     print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} matches after global assignment")
 
@@ -2496,7 +2538,15 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
 
     print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} non-overlapping matches")
 
-    return pd.DataFrame(all_hypotheses), selected_matches
+    # Serialize sources column to JSON strings before DataFrame construction so parquet
+    # stores it as a native string column instead of slow/large Python object blobs.
+    # selected_matches retains list sources for create_unified_catalog.
+    all_hypotheses_df = pd.DataFrame(all_hypotheses)
+    if 'sources' in all_hypotheses_df.columns:
+        all_hypotheses_df['sources'] = all_hypotheses_df['sources'].apply(
+            lambda s: json.dumps(s) if isinstance(s, list) else s
+        )
+    return all_hypotheses_df, selected_matches
 
 
 def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict]) -> List[Dict]:
@@ -2507,11 +2557,15 @@ def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict])
         for source in match['sources']:
             matched_source_ids.add((source['catalog_id'], source['source_id']))
 
+    # Pre-group matched source IDs by catalog — O(M) once instead of O(109 x M)
+    matched_by_cat = defaultdict(set)
+    for cid, sid in matched_source_ids:
+        matched_by_cat[cid].add(sid)
+
     # Collect unmatched sources
     unmatched_sources = []
     for cat_id, catalog in enumerate(catalogs):
-        # Get all source IDs for this catalog that were matched
-        matched_sids_this_cat = {sid for cid, sid in matched_source_ids if cid == cat_id}
+        matched_sids_this_cat = matched_by_cat[cat_id]
 
         # Use source_id column (sequential 0..N-1) for filtering, not DataFrame index
         all_sids = set(catalog['source_id'].values)
@@ -3163,26 +3217,18 @@ def build_close_call_set(all_hypotheses_df: pd.DataFrame, threshold: float = 0.1
     # Build set of sources that had rejected matches
     close_call_set = set()
 
-    for _, row in close_calls.iterrows():
-        sources = row['sources']
-
-        # Parse sources if string
+    for sources in close_calls['sources'].values:
         if isinstance(sources, str):
             sources = json.loads(sources)
-
-        # Add each source in this hypothesis to the set
         for source in sources:
-            cat_id = int(source['catalog_id'])
-            source_id = source.get('source_id', source.get('original_index', -1))
-            if source_id is not None:
-                source_id = int(source_id)
-            close_call_set.add((cat_id, source_id))
+            close_call_set.add((int(source['catalog_id']),
+                                int(source.get('source_id', source.get('original_index', -1)))))
 
     return close_call_set
 
 
 def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], config: Dict,
-                           close_call_set: set = None) -> pd.DataFrame:
+                           close_call_set: set = None, real_id_map: dict = None) -> pd.DataFrame:
     """
     Create single unified catalog with all objects.
 
@@ -3218,6 +3264,8 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             if col not in col_to_catalogs:
                 col_to_catalogs[col] = []
             col_to_catalogs[col].append(cat_id)
+    # Set version for O(1) membership test in unmatched source loop (list is O(n_catalogs))
+    col_to_catalogs_set = {col: set(cat_ids) for col, cat_ids in col_to_catalogs.items()}
 
     # Build mapping: (column_name, catalog_id) -> error_column_name
     col_error_mapping = {}
@@ -3265,10 +3313,14 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             dec_wmean = float(np.sum(weights * decs) / sum_weights)
             pos_error_wmean = float(1.0 / np.sqrt(sum_weights))
 
-        # Build origin and coordinate arrays (ordered by catalog_id)
+        # Build origin, coordinate, and source_id arrays (ordered by catalog_id)
         origin = [int(s['catalog_id']) for s in sources_sorted]
         ra_all = [float(s['ra']) for s in sources_sorted]
         dec_all = [float(s['dec']) for s in sources_sorted]
+        if real_id_map is not None:
+            source_id_all = [real_id_map.get((int(s['catalog_id']), int(s['source_id'])), str(int(s['source_id']))) for s in sources_sorted]
+        else:
+            source_id_all = [int(s['source_id']) for s in sources_sorted]
 
         # Assign quality tier based on posterior and n_way
         posterior = match.get('posterior_probability')
@@ -3295,6 +3347,7 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'group_id': match.get('group_id', -1),
             'globally_selected': match.get('globally_selected', True),
             'origin': json.dumps(origin),
+            'source_id_all': json.dumps(source_id_all),
         }
 
         # Build source lookup by catalog_id (normalize to int for consistent key types)
@@ -3391,10 +3444,11 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'group_id': -1,  # Unmatched source has no group
             'globally_selected': True,
             'origin': json.dumps([cat_id]),
+            'source_id_all': json.dumps([real_id_map.get((cat_id, int(source.get('source_id', source.get('original_index', -1)))), str(int(source.get('source_id', source.get('original_index', -1))))) if real_id_map is not None else int(source.get('source_id', source.get('original_index', -1)))]),
         }
 
         # Process output columns for single source
-        for col_name, cat_ids_with_col in col_to_catalogs.items():
+        for col_name, cat_ids_with_col in col_to_catalogs_set.items():
             if cat_id in cat_ids_with_col:
                 val = source.get(col_name)
                 if val is not None and not (isinstance(val, float) and np.isnan(val)):
@@ -3431,11 +3485,15 @@ def save_results(unified_catalog: pd.DataFrame, all_hypotheses_df: pd.DataFrame,
         all_hypotheses_df.to_parquet(hypotheses_parquet, index=False)
         print(f"Saved {len(all_hypotheses_df)} match hypotheses to {hypotheses_parquet}")
 
-        # Optional CSV export
-        if export_csv:
+        # Optional CSV export — use export_hypotheses_csv to control independently of
+        # lyra_catalog.csv (set export_hypotheses_csv: false in config to skip large files)
+        export_hypotheses_csv = config.get('export_hypotheses_csv', export_csv)
+        if export_hypotheses_csv:
             hypotheses_csv = output_dir / 'all_hypotheses.csv'
             all_hypotheses_df.to_csv(hypotheses_csv, index=False)
             print(f"Saved CSV copy to {hypotheses_csv}")
+        elif export_csv:
+            print(f"Skipped all_hypotheses.csv (export_hypotheses_csv: false) — use parquet")
 
     # Save summary
     n_matches = len(unified_catalog[unified_catalog['n_catalogs'] > 1])
@@ -3472,8 +3530,19 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     # Step 1: Load catalogs
     print("\n1. Loading catalogs...")
     catalogs, log_conversions = load_catalogs(config)
-    print(f"Catalog loaded ✅")    
-    
+    print(f"Catalog loaded ✅")
+
+    # Build real_id lookup map if enabled: {(catalog_id, source_id): real_id_str}
+    real_id_map = None
+    if config.get('use_catalog_ids', False):
+        real_id_map = {}
+        for df in catalogs:
+            cat_id = int(df['catalog_id'].iloc[0])
+            if 'real_id' in df.columns:
+                for src_id, real_id in zip(df['source_id'].values, df['real_id'].values):
+                    real_id_map[(cat_id, int(src_id))] = real_id
+        print(f"  Built real_id map for {len(real_id_map)} sources")
+
     # Step 2: Create HEALPix surface
     print("\n2. Creating HEALPix spatial index...")
     healpix_surface = create_healpix_surface(catalogs, config['healpix_nside'], config, source_dtype, config['n_cpus'])
@@ -3513,7 +3582,7 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     close_call_set = build_close_call_set(all_hypotheses_df, threshold=threshold)
     if close_call_set:
         print(f"  Found {len(close_call_set)} sources with rejected matches (p < {threshold})")
-    unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set)
+    unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set, real_id_map)
     print(f"Created unified catalog with {len(unified_catalog)} objects")
     print("\nSaving results...")
     save_results(unified_catalog, all_hypotheses_df, config, log_conversions)

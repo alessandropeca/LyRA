@@ -78,6 +78,11 @@ output_dir: results/
 save_diagnostics: true
 save_plots: true
 export_csv: true                           # Export CSV copies alongside Parquet files
+export_hypotheses_csv: false               # Set false to skip all_hypotheses.csv (can be 100GB+ at scale)
+
+# Source ID tracking in output
+use_catalog_ids: false                     # If true, use real catalog IDs in source_id_all column
+id_columns: [null, null, null]             # Column name per catalog (null = use row index); only used when use_catalog_ids: true
 
 # ========== HYPOTHESIS GENERATION ==========
 

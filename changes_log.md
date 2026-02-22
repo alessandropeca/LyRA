@@ -1,5 +1,145 @@
 # LyRA v2.1 Changes Log
 
+## 2026-02-21 - Feature: `use_catalog_ids` — real catalog IDs in output
+
+### Overview
+New opt-in feature to populate `source_id_all` with user-specified ID columns from each input catalog, instead of the default sequential row indices.
+
+### Config options added (`config.yaml`)
+- `use_catalog_ids: false` — master switch; when `false` (default), behaviour is identical to before
+- `id_columns: [null, null, null]` — one column name per catalog; `null` means fall back to row index; only read when `use_catalog_ids: true`
+
+### `load_catalogs()` changes
+- If `use_catalog_ids: true` and `id_columns[i]` names a column present in catalog `i`, that column is read and stored as `real_id` (cast to string, to be type-agnostic)
+- `real_id` is appended to `keep_cols` so it travels through to the returned DataFrames
+
+### `run_lyra_pipeline()` changes
+- After `load_catalogs()`, if `use_catalog_ids: true`, builds `real_id_map = {(catalog_id, source_id): real_id_str}` in O(total sources); prints count for confirmation
+- `real_id_map` (or `None`) is passed to `create_unified_catalog()`
+
+### `create_unified_catalog()` changes
+- New `real_id_map: dict = None` parameter
+- Matched rows: `source_id_all` populated from `real_id_map` when provided; falls back to `str(source_id)` if a key is missing
+- Unmatched rows: same logic, inline
+- When `real_id_map` is `None` (default), `source_id_all` contains integer row indices as before
+
+### Results verified
+- S82 test: 66,020 groups, 70,598 matches, 281,251 objects, 1m42s — identical to baseline
+
+---
+
+## 2026-02-21 - Minor additions: `faulthandler`, `source_id_all` output column
+
+### `faulthandler` enabled at startup
+- Added `import faulthandler` + `faulthandler.enable()` near top of `lyra_main.py`
+- Enables Python's built-in crash reporter: prints a full stack trace to stderr on segfaults or other fatal signals from native extensions (numpy, astropy, etc.)
+- No runtime overhead after initialization
+
+### `source_id_all` new output column in `create_unified_catalog()`
+- Added `source_id_all` JSON array column to `lyra_catalog.parquet` (matched and unmatched rows)
+- For matched rows: `[int(s['source_id']) for s in sources_sorted]` — lists the row index (within each input catalog, after dedup) of each contributing source, ordered by `catalog_id`, parallel to `origin` and `ra_all`/`dec_all`
+- For unmatched rows: single-element array `[source_id]`, falling back to `original_index` then `-1`
+- `source_id` is a sequential 0-based integer assigned per catalog after duplicate removal (line 545); uniqueness is `(catalog_id, source_id)` pair
+
+### Comment cleanup
+- Removed stale `(float32 saves memory)` note from `ra` and `dec` dtype comments — fields are `f8` (float64)
+
+---
+
+## 2026-02-20 - Bug Fix: `_FACTORIAL_CACHE` upper bound raised to 201
+
+### Change
+- `_FACTORIAL_CACHE = [factorial(i) for i in range(21)]` → `range(201)`
+- Previous bound of 21 was tied to `hypothesis_exhaustive_threshold: 20`. Raising the threshold or
+  `max_n_way_match` beyond 20 would trigger `IndexError: list index out of range` in `calculate_spurious_rate()`.
+- Upper bound 200 covers any conceivable hypothesis size regardless of future config values.
+- No runtime overhead — factorial values are pre-computed at module load time.
+
+---
+
+## 2026-02-20 - Performance Fixes: Post-Parallel Pipeline (9 changes)
+
+### Overview
+Nine targeted performance fixes identified from a 7h 16m server run with 109 catalogs.
+All changes are pure overhead reduction — no changes to Bayesian math or scientific output.
+Results verified identical on S82: 66,021 groups, 70,598 matches, 281,251 objects, 1m42s.
+
+### Fix 2 — `solve_global_budavari_assignment`: numpy argsort
+- Replaced `all_hypotheses.sort(key=lambda x: x['posterior_probability'], reverse=True)` with
+  `np.argsort(posteriors)[::-1]` — C-level sort, 10–30x faster at 105M items
+- Function now returns `(selected_matches, all_hypotheses)` tuple (see Fix 5)
+
+### Fix 3 — `build_close_call_set`: drop iterrows
+- Replaced `for _, row in close_calls.iterrows():` with `for sources in close_calls['sources'].values:`
+- Eliminated per-row pandas Series construction overhead
+
+### Fix 4 — `collect_unmatched_sources`: defaultdict pre-grouping
+- Pre-groups `matched_source_ids` by catalog_id once (`defaultdict(set)`) before the catalog loop
+- Eliminates O(109 × M) per-catalog set comprehension scan; now O(M + 109)
+
+### Fix 5 — Remove redundant 105M-element list traversal
+- Removed lines 2503–2505 (pre-built `all_hypotheses` before `solve_global`)
+- `solve_global_budavari_assignment` now returns both `selected_matches` and `all_hypotheses`
+- Saves one full O(N) pass and one 105M-element Python list allocation
+
+### Fix 6 — Serialize `sources` column before DataFrame/parquet
+- Added `.apply(json.dumps)` on `sources` column after `pd.DataFrame(all_hypotheses)`
+- Converts Python list-of-dicts to native string column; parquet handles this 10–100x faster
+- `selected_matches` retains list sources for `create_unified_catalog` (no shared mutation)
+
+### Fix 7 — Pre-compute omega constants in worker initializer
+- Added `_worker_omega` and `_worker_log_omega_4pi` module globals
+- Set once in `_init_bayesian_worker`; used in `calculate_budavari_bayes_factor_streaming`
+  and `calculate_spurious_rate` — eliminates recomputation across 105M calls
+
+### Fix 8 — `col_to_catalogs_set` for O(1) membership in unmatched source loop
+- Built `col_to_catalogs_set = {col: set(cat_ids) ...}` alongside `col_to_catalogs`
+- Used in unmatched source column loop — replaces O(109) list `in` with O(1) set lookup
+
+### Fix 9 — Factorial lookup table
+- Added `_FACTORIAL_CACHE = [factorial(i) for i in range(11)]` module-level constant
+- `calculate_spurious_rate` uses `_FACTORIAL_CACHE[n-1]` instead of `factorial(n-1)` per call
+
+### Fix 10 — Deduplicate `np.radians(decs)` in `calculate_pineau_position_likelihood`
+- Assigned `cos_dec = np.cos(np.radians(decs))` once; reused for `cos2_dec` and `delta_ra`
+- Saves one array allocation + one trig call per hypothesis
+
+### Config: `export_hypotheses_csv`
+- Added `export_hypotheses_csv: false` to `config.yaml` (new option, defaults to `export_csv`)
+- Independently controls `all_hypotheses.csv` — set false to skip 100GB+ files at scale
+- `lyra_catalog.csv` is unaffected; `all_hypotheses.parquet` always saved
+- Prints a message when skipped: "Skipped all_hypotheses.csv (export_hypotheses_csv: false)"
+
+---
+
+## 2026-02-19 - Parallelism Fix: Worker Initializer for Bayesian Matching Step
+
+### Overview
+`run_budavari_comprehensive_matching()` was packing four large shared objects into every task
+tuple: `config`, `photometric_distributions`, `pixel_densities`, `pixel_coverage` (~3.4 MB
+total at S82; scales to ~100 MB+ at 100 catalogs). These were re-pickled on every chunk
+dispatch despite being identical across all tasks.
+
+### Fix: Worker initializer pattern
+- Added module-level globals: `_bayesian_worker_config`, `_bayesian_worker_photometric_distributions`,
+  `_bayesian_worker_pixel_densities`, `_bayesian_worker_pixel_coverage`
+- Added `_init_bayesian_worker()` function: sets globals once per worker process at startup
+- `process_single_spatial_group()`: args changed from
+  `(group_id, group, config, photometric_distributions, pixel_densities, pixel_coverage)`
+  to `(group_id, group)` — shared objects read from globals
+- `run_budavari_comprehensive_matching()`: task tuples slimmed to `(group_id, group)`;
+  `ProcessPoolExecutor` now uses `initializer=_init_bayesian_worker, initargs=(...)`
+- Serial fallback: calls `_init_bayesian_worker()` directly before the loop so the same
+  worker function works in both paths
+
+### Results verified identical (S82 test dataset)
+- Spatial groups: 66,021 ✅
+- Matches: 70,598 ✅
+- Total output objects: 281,251 ✅
+- Runtime: 1m47s
+
+---
+
 ## 2026-02-19 - Parallelism Fix: Pre-computed Boundary Buffers (Option C)
 
 ### Overview

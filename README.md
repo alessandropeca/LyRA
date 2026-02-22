@@ -11,7 +11,7 @@ LyRA performs probabilistic source association across multiple astronomical cata
 - **Bayesian Matching**: Computes posterior probabilities for all possible source associations
 - **Multi-Catalog Support**: Matches across 2 to 100+ catalogs simultaneously
 - **Position Uncertainty Handling**: Properly weights sources by measurement precision
-- **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation and pre-indexed photometric distributions
+- **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation, pre-indexed photometric distributions, and memory-efficient parallelism (works on Linux and macOS with any number of CPUs)
 - **Quality Classification**: SECURE/RELIABLE/POSSIBLE/UNSURE tiers for easy filtering
 
 ## Installation
@@ -72,6 +72,10 @@ python lyra_main.py config.yaml
 | `posterior_probability_threshold` | Minimum posterior for accepted matches | 0.1 |
 | `healpix_nside` | HEALPix resolution (higher = finer) | 512 |
 | `n_cpus` | Number of parallel workers | 4 |
+| `use_catalog_ids` | Use real catalog IDs in `source_id_all` output column | `false` |
+| `id_columns` | Column name per catalog for real IDs (one per catalog, `null` = row index) | `[null, ...]` |
+
+> **Server note:** `n_cpus` can be set to the full core count of the machine. Shared data structures (photometric distributions, pixel densities, spatial index) are loaded once per worker process at startup — not once per task — so memory usage scales with workers, not with task count.
 
 See `config.yaml` for a complete example with all parameters.
 
