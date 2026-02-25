@@ -503,6 +503,7 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
     """Load all catalogs specified in configuration"""
     catalogs = []
     log_conversions = []
+    log10_converted_columns = set()
 
     # Collect all magnitude columns (for B_phot)
     mag_cols_all = [col for group in config['magnitude_columns'] for col in group]
@@ -580,6 +581,7 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
                 if fraction_small > 0.5:  # If majority are <1
                     conversion_msg = f"Catalog {i+1} ({file_path}): Converting {col} to log10 scale (majority of values <1)"
                     log_conversions.append(conversion_msg)
+                    log10_converted_columns.add(col)
                     print(f"  Converting {col} to log10 scale (majority of values <1)")
                     df[col] = df[col].apply(lambda x: np.log10(x) if pd.notna(x) and x > 0 else x)
         
@@ -587,7 +589,7 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
         catalogs.append(df)
         print(f"  Loaded {len(df)} sources")
     
-    return catalogs, log_conversions
+    return catalogs, log_conversions, log10_converted_columns
 
 def process_catalog(catalog: pd.DataFrame, nside: int, config: Dict, source_dtype: np.dtype) -> Dict[int, np.ndarray]:
     """Process a single catalog into HEALPix pixels with structured arrays"""
@@ -3083,7 +3085,7 @@ def compute_flux_weighted_average(values: List[float], errors: List[float], orig
         fallback: Weighting fallback scheme ('equal', 'position_error', 'catalog_weights')
         catalog_weights: Per-catalog weights (0-1 scale)
         pos_errors: Dict mapping catalog_id to position error
-        is_magnitude: If True, average in flux space; if False, simple weighted average
+        is_magnitude: If True, treat as magnitude (10^(-0.4*v) space); if False, treat as log10(flux) (10^v space)
 
     Returns:
         Weighted average value
@@ -3161,8 +3163,12 @@ def compute_flux_weighted_average(values: List[float], errors: List[float], orig
         avg_mag = -2.5 * np.log10(avg_flux)
         return float(avg_mag)
     else:
-        # Linear average for flux values
-        return float(np.sum(weights * values))
+        # Log10(flux) values: convert to linear flux, average, return log10
+        fluxes = 10 ** values
+        avg_flux = np.sum(weights * fluxes)
+        if avg_flux <= 0:
+            return None
+        return float(np.log10(avg_flux))
 
 
 def assign_quality_tier(posterior: float, n_way: int) -> str:
@@ -3228,7 +3234,8 @@ def build_close_call_set(all_hypotheses_df: pd.DataFrame, threshold: float = 0.1
 
 
 def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], config: Dict,
-                           close_call_set: set = None, real_id_map: dict = None) -> pd.DataFrame:
+                           close_call_set: set = None, real_id_map: dict = None,
+                           log10_converted_columns: set = None) -> pd.DataFrame:
     """
     Create single unified catalog with all objects.
 
@@ -3274,12 +3281,8 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             if i < len(err_cols) and err_cols[i]:
                 col_error_mapping[(col, cat_id)] = err_cols[i]
 
-    # Determine which columns are likely magnitudes vs fluxes
-    # Heuristic: columns with 'flux' in name (case-insensitive) are fluxes
-    flux_columns = set()
-    for col in col_to_catalogs.keys():
-        if 'flux' in col.lower():
-            flux_columns.add(col)
+    # Columns actually converted to log10 at load time
+    log10_columns = log10_converted_columns or set()
 
     # Process cross-catalog matches
     for i, match in enumerate(matches):
@@ -3400,7 +3403,7 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
                     valid_errors = [errors[i] for i in valid_indices]
                     valid_origins = [value_origins[i] for i in valid_indices]
 
-                    is_magnitude = col_name not in flux_columns
+                    is_magnitude = col_name not in log10_columns
                     avg_value = compute_flux_weighted_average(
                         valid_values, valid_errors, valid_origins,
                         averaging_fallback, catalog_weights, pos_errors_dict,
@@ -3529,7 +3532,7 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     
     # Step 1: Load catalogs
     print("\n1. Loading catalogs...")
-    catalogs, log_conversions = load_catalogs(config)
+    catalogs, log_conversions, log10_converted_columns = load_catalogs(config)
     print(f"Catalog loaded ✅")
 
     # Build real_id lookup map if enabled: {(catalog_id, source_id): real_id_str}
@@ -3582,7 +3585,7 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     close_call_set = build_close_call_set(all_hypotheses_df, threshold=threshold)
     if close_call_set:
         print(f"  Found {len(close_call_set)} sources with rejected matches (p < {threshold})")
-    unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set, real_id_map)
+    unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set, real_id_map, log10_converted_columns)
     print(f"Created unified catalog with {len(unified_catalog)} objects")
     print("\nSaving results...")
     save_results(unified_catalog, all_hypotheses_df, config, log_conversions)
