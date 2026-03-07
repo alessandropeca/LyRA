@@ -655,13 +655,18 @@ def process_catalog(catalog: pd.DataFrame, nside: int, config: Dict, source_dtyp
             structured_array[i]['pixel'] = source_data['pixel']
             structured_array[i]['original_index'] = source_data['original_index']
 
-            # Set magnitude fields (initialize with NaN, then populate if available)
+            # Set magnitude and error fields (initialize with NaN, then populate if available)
             for field_name in structured_array.dtype.names:
                 if field_name.startswith('mag_'):
                     structured_array[i][field_name] = np.nan
                     original_mag_name = field_name[4:]  # Remove 'mag_' prefix
                     if original_mag_name in source_data:
                         structured_array[i][field_name] = source_data[original_mag_name]
+                elif field_name.startswith('err_'):
+                    structured_array[i][field_name] = np.nan
+                    original_err_name = field_name[4:]  # Remove 'err_' prefix
+                    if original_err_name in source_data:
+                        structured_array[i][field_name] = source_data[original_err_name]
 
         local_surface[pixel_id] = structured_array
 
@@ -838,9 +843,10 @@ def calculate_group_extent(sources):
     ras = [s['ra'] for s in sources]
     decs = [s['dec'] for s in sources]
 
-    # Apply cosine correction for RA span
+    # Apply cosine correction for RA span (circular: handle 0°/360° wraparound)
     mean_dec = np.mean(decs)
-    ra_span = (max(ras) - min(ras)) * np.cos(np.radians(mean_dec))
+    ra_span_direct = max(ras) - min(ras)
+    ra_span = min(ra_span_direct, 360.0 - ra_span_direct) * np.cos(np.radians(mean_dec))
     dec_span = (max(decs) - min(decs))
 
     return max(ra_span, dec_span) * 3600  # in arcseconds
@@ -1725,18 +1731,21 @@ def estimate_B_pos_for_hypothesis(sources: List[Dict]) -> float:
         return 0.0
 
     # Calculate weighted mean position
-    # RA weighted mean uses cos²(dec) metric correction
+    # RA weighted mean uses cos²(dec) metric correction + circular mean for 0°/360° wraparound
     cos2_decs = [np.cos(np.radians(s['dec']))**2 for s in sources]
     ra_eff_weights = [w * c for w, c in zip(weights, cos2_decs)]
     sum_ra_eff = max(sum(ra_eff_weights), 1e-10)
-    ra_mean = sum(wc * s['ra'] for wc, s in zip(ra_eff_weights, sources)) / sum_ra_eff
+    sin_ra_sum = sum(wc * np.sin(np.radians(s['ra'])) for wc, s in zip(ra_eff_weights, sources))
+    cos_ra_sum = sum(wc * np.cos(np.radians(s['ra'])) for wc, s in zip(ra_eff_weights, sources))
+    ra_mean = np.degrees(np.arctan2(sin_ra_sum, cos_ra_sum)) % 360.0
     dec_mean = sum(w * s['dec'] for w, s in zip(weights, sources)) / sum_weights
 
     # Calculate chi-squared: sum of weighted squared distances from mean
     chi_sq = 0.0
     for w, s in zip(weights, sources):
-        # Angular separation from weighted mean — per-source cos(dec)
-        d_ra = (s['ra'] - ra_mean) * np.cos(np.radians(s['dec'])) * 3600  # arcsec
+        # Angular separation from weighted mean — per-source cos(dec), RA wraparound-safe
+        d_ra_deg = (s['ra'] - ra_mean + 180) % 360 - 180  # wrap to [-180, 180]
+        d_ra = d_ra_deg * np.cos(np.radians(s['dec'])) * 3600  # arcsec
         d_dec = (s['dec'] - dec_mean) * 3600  # arcsec
         sep_sq = d_ra**2 + d_dec**2
         sigma = s.get('pos_error', 1.0)
@@ -2526,17 +2535,21 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
 
     print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} matches after global assignment")
 
-    # NOW apply posterior probability threshold to final selected matches
+    # Apply threshold using match_probability (= B_total/(1+B_total)), not group-normalized
+    # posterior_probability. Group-normalized posteriors are suppressed when a dominant
+    # hypothesis (high B_total) is present — valid non-overlapping sub-matches get pushed
+    # to near-zero even though their absolute match quality is high. match_probability is
+    # group-independent and correctly reflects the quality of each individual match.
     posterior_threshold = config.get('posterior_probability_threshold', 0.05)
 
     if posterior_threshold > 0:
         matches_before_filter = len(selected_matches)
         selected_matches = [
             m for m in selected_matches
-            if m.get('posterior_probability', 0) >= posterior_threshold
+            if m.get('match_probability', 0) >= posterior_threshold
         ]
         matches_after_filter = len(selected_matches)
-        print(f"Applied posterior threshold {posterior_threshold}: {matches_before_filter} -> {matches_after_filter} matches")
+        print(f"Applied match_probability threshold {posterior_threshold}: {matches_before_filter} -> {matches_after_filter} matches")
 
     print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} non-overlapping matches")
 
@@ -3304,15 +3317,17 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
         sum_weights = np.sum(weights)
 
         if sum_weights == 0 or not np.isfinite(sum_weights):
-            # Fallback to simple mean
-            ra_wmean = float(np.mean(ras))
+            # Fallback to circular mean (handles 0°/360° wraparound)
+            ra_wmean = float(np.degrees(np.arctan2(np.mean(np.sin(np.radians(ras))), np.mean(np.cos(np.radians(ras))))) % 360)
             dec_wmean = float(np.mean(decs))
             pos_error_wmean = float(np.mean(pos_errors))
         else:
-            # RA weighted mean uses cos²(dec) metric correction
+            # RA weighted mean: cos²(dec) metric correction + circular mean for 0°/360° wraparound
             cos2_dec = np.cos(np.radians(decs))**2
             ra_eff_weights = weights * cos2_dec
-            ra_wmean = float(np.sum(ra_eff_weights * ras) / np.sum(ra_eff_weights))
+            sin_ras = np.sin(np.radians(ras))
+            cos_ras = np.cos(np.radians(ras))
+            ra_wmean = float(np.degrees(np.arctan2(np.sum(ra_eff_weights * sin_ras), np.sum(ra_eff_weights * cos_ras))) % 360)
             dec_wmean = float(np.sum(weights * decs) / sum_weights)
             pos_error_wmean = float(1.0 / np.sqrt(sum_weights))
 

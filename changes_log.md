@@ -1,5 +1,68 @@
 # LyRA v2.1 Changes Log
 
+## 2026-03-06 - Bug Fix: RA wraparound + err_* NaN initialization
+
+### Bug 1: RA wraparound in three locations
+Arithmetic RA mean and span are incorrect near RA=0°/360° (e.g., sources at 359.99° and 0.01° → mean = 180° instead of 0°/360°). Three affected locations fixed with circular equivalents:
+
+**`calculate_group_extent()` (line 848)**
+- Was: `ra_span = (max(ras) - min(ras)) * cos(mean_dec)` → catastrophically wrong near 0°
+- Fix: `ra_span = min(span_direct, 360 - span_direct) * cos(mean_dec)`
+
+**`calculate_pineau_position_likelihood()` (lines 1733–1742)**
+- Was: arithmetic mean RA → `(s['ra'] - ra_mean) * cos(dec) * 3600`
+- Fix: circular mean via `arctan2(Σ w sin(RA), Σ w cos(RA)) % 360`; d_ra uses `(s['ra'] - ra_mean + 180) % 360 - 180` for wraparound-safe difference
+
+**`create_unified_catalog()` (lines 3313–3322)**
+- Was: `np.mean(ras)` fallback and `Σ w*RA / Σ w` main path
+- Fix: both use `arctan2(Σ w sin(RA), Σ w cos(RA)) % 360` circular mean
+
+### Bug 2: `err_*` structured array fields not NaN-initialized
+`process_catalog()` used `np.empty()` which leaves `err_*` fields with arbitrary garbage memory. `structured_array_to_dict_list()` conditionally includes them only if `not np.isnan(value)` — garbage non-NaN floats would silently propagate to source dicts and then into weighted averaging.
+
+**Fix (`process_catalog()`, lines 665–669)**
+- Added `elif field_name.startswith('err_'):` block mirroring the existing `mag_*` pattern
+- Initializes to `np.nan`, then populates from `source_data[original_err_name]` if the column is present
+
+### Files modified
+- `lyra_main.py`: 4 locations changed (calculate_group_extent, calculate_pineau_position_likelihood, create_unified_catalog, process_catalog)
+
+---
+
+## 2026-03-06 - Bug Fix: match_probability threshold for greedy-selected matches
+
+### Root cause
+In `run_budavari_comprehensive_matching()`, the post-hoc threshold at lines 2532–2537 used
+`posterior_probability` (group-normalized) to filter the greedy-selected matches. In large
+spatial groups with a dominant hypothesis (very high B_total, e.g. 3.36e68 for well-matched
+8-way AGN counterparts), the denominator of the posterior suppresses ALL other hypotheses
+to near-zero — even valid, non-overlapping sub-matches with match quality near 1.0.
+
+Concrete example: dominant B_total = 3.36e68, secondary {A,B} B_total = 5.5e8:
+- `posterior_probability` of {A,B} = 5.5e8 / 3.36e68 ≈ 1.6e-60 < 1e-50 → wrongly killed
+- `match_probability` of {A,B} = 5.5e8 / (5.5e8+1) ≈ 0.9998 → correctly passes
+
+This explains the 1,208 KQCG/WISEA pairs that were observed as `group_id=-1` singletons
+in the AGNDB pipeline despite having identical RA/DEC coordinates. The pairs landed in
+large spatial groups dominated by genuine multi-catalog AGN matches; the greedy resolver
+correctly selected {A,B} as a non-overlapping secondary match, but the post-hoc threshold
+then removed it.
+
+### Fix (`lyra_main.py`, lines 2529–2539)
+Changed the threshold field from `posterior_probability` to `match_probability`.
+`match_probability = B_total / (B_total + 1)` is group-independent and correctly reflects
+absolute match quality regardless of other hypotheses in the group.
+
+- Genuinely bad matches (`B_total=0`, `match_probability=-99`): still correctly killed
+- Valid secondary matches suppressed by dominant hypothesis: now correctly preserved
+- S82 test verified: zero change in behaviour (143 killed matches have match_probability=-99
+  under both old and new threshold; zero matches are newly saved in the 3-catalog test case)
+
+### File modified
+- `lyra_main.py`: 1 line changed in `run_budavari_comprehensive_matching()` + comment added
+
+---
+
 ## 2026-02-21 - Feature: `use_catalog_ids` — real catalog IDs in output
 
 ### Overview
