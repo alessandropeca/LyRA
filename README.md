@@ -74,6 +74,8 @@ python lyra_main.py config.yaml
 | `n_cpus` | Number of parallel workers | 4 |
 | `use_catalog_ids` | Use real catalog IDs in `source_id_all` output column | `false` |
 | `id_columns` | Column name per catalog for real IDs (one per catalog, `null` = row index) | `[null, ...]` |
+| `exact_coordinate_match_override` | Force-match sources with near-identical coordinates when density prior dominates | `true` |
+| `exact_coordinate_match_override_radius` | Separation threshold in arcsec for the override (0.1 mas) | `0.0001` |
 
 > **Server note:** `n_cpus` can be set to the full core count of the machine. Shared data structures (photometric distributions, pixel densities, spatial index) are loaded once per worker process at startup — not once per task — so memory usage scales with workers, not with task count.
 

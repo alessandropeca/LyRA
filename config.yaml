@@ -53,7 +53,14 @@ catalog_averaging_weights: [0.5, 1.0, 0.75]
 # ========== MATCHING THRESHOLDS ==========
 
 # Posterior probability threshold (recommended for crowded fields)
-posterior_probability_threshold: !!float 1e-50     
+posterior_probability_threshold: !!float 1e-50
+
+# Exact coordinate match override: force B_total=1e10 when two sources share
+# machine-precision identical coordinates (max_sep < 1e-10 arcsec). Bypasses
+# the density prior for shared-astrometry duplicates where the statistical
+# independence assumption breaks down. Only fires when B_total is already > 0.
+exact_coordinate_match_override: true
+exact_coordinate_match_override_radius: 0.0001   # arcsec (0.1 mas); sources closer than this with B_total < 1 are force-matched
 
 # Legacy Bayes factor threshold (used for early exit optimization)
 min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crowded field priors

@@ -1,5 +1,37 @@
 # LyRA v2.1 Changes Log
 
+## 2026-03-23 - Feature: Exact coordinate match override
+
+### Bug fixed
+In crowded sky regions, the Bayesian spurious rate λ = Ω × geo × ∏ρ can be so large that it overwhelms the positional Bayes factor even when two sources from different catalogs have machine-precision identical coordinates (ΔRA = ΔDec = 0). At zero separation chi-squared = 0 so B_pos is at its maximum (`sqrt[det(Σ)/∏det(V_i)] × 2^(n-1)`), but the density prior can still drive B_total below the acceptance threshold. Affects shared-astrometry source pairs (e.g. KQCG/WISEA) in dense fields.
+
+### Fix — `calculate_budavari_posteriors_streaming()` (~line 2298)
+After computing `max_sep` and before assembling the result dict, added:
+```python
+override_radius = config.get('exact_coordinate_match_override_radius', 1e-4)
+if config.get('exact_coordinate_match_override', True) and max_sep < override_radius and 0 < bf_components['B_total'] < 1.0:
+    bf_components['B_total'] = 1e10
+    bf_components['match_probability'] = 1e10 / (1e10 + 1.0)
+```
+- Threshold `0.0001` arcsec (0.1 mas): at this separation χ² < 1e-5 for any realistic position errors so B_pos is indistinguishable from its zero-separation maximum; safely below any physical instrument resolution
+- `B_total = 1e10` → `match_probability ≈ 1 - 1e-10` → SECURE quality tier
+- `match_probability` updated alongside `B_total` (critical: post-hoc filter at line 2549 uses `match_probability`, not `B_total`)
+- Guard `0 < B_total` excludes sentinel `B_total=0.0` cases from early-exit failure paths
+- Scientifically justified: at zero separation the statistical independence assumption of Budavari & Szalay (2008) breaks down — identical coordinates arise from shared astrometric heritage, not chance alignment
+
+### New config parameters — `config.yaml`
+```yaml
+exact_coordinate_match_override: true             # default on
+exact_coordinate_match_override_radius: 0.0001    # arcsec (0.1 mas)
+```
+Set `exact_coordinate_match_override: false` to disable. Radius is tunable — threshold chosen at 0.1 mas because B_pos is indistinguishable from its zero-separation maximum at this scale (χ² < 1e-5 for any realistic position errors).
+
+### Files modified
+- `lyra_main.py`: 1 location changed (`calculate_budavari_posteriors_streaming`, ~line 2298)
+- `config.yaml`: 2 new parameters added (`exact_coordinate_match_override`, `exact_coordinate_match_override_radius`)
+
+---
+
 ## 2026-03-06 - Bug Fix: RA wraparound + err_* NaN initialization
 
 ### Bug 1: RA wraparound in three locations
