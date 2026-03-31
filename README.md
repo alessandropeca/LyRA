@@ -10,7 +10,7 @@ LyRA performs probabilistic source association across multiple astronomical cata
 
 - **Bayesian Matching**: Computes posterior probabilities for all possible source associations
 - **Multi-Catalog Support**: Matches across 2 to 100+ catalogs simultaneously
-- **Position Uncertainty Handling**: Properly weights sources by measurement precision
+- **Position Uncertainty Handling**: Properly weights sources by measurement precision, with per-catalog-pair search radii
 - **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation, pre-indexed photometric distributions, and memory-efficient parallelism (works on Linux and macOS with any number of CPUs)
 - **Quality Classification**: SECURE/RELIABLE/POSSIBLE/UNSURE tiers for easy filtering
 

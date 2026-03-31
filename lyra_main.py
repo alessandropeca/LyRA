@@ -24,6 +24,7 @@ import warnings
 from pathlib import Path
 from multiprocessing import cpu_count
 from itertools import combinations, product
+import math
 from math import factorial
 from collections import defaultdict
 from typing import List, Dict, Tuple, Optional
@@ -702,10 +703,14 @@ def form_spatial_groups(sources_by_pixel, config):
     Enhanced spatial grouping with overlapping boundaries to prevent runaway chains.
     Parameters automatically derived from search radius.
     """
-    # Extract search radius from config
+    # Compute max pair search radius: multiplier * sqrt(sigma_1^2 + sigma_2^2)
     angular_resolutions = config.get('angular_resolutions')
     search_radius_multiplier = config.get('search_radius_multiplier', 2.0)
-    search_radius_arcsec = search_radius_multiplier * max(angular_resolutions)
+    sorted_resolutions = sorted(angular_resolutions, reverse=True)
+    if len(sorted_resolutions) >= 2:
+        search_radius_arcsec = search_radius_multiplier * math.sqrt(sorted_resolutions[0]**2 + sorted_resolutions[1]**2)
+    else:
+        search_radius_arcsec = search_radius_multiplier * sorted_resolutions[0]
 
     # Auto-calculate parameters from search radius
     spatial_group_extent_multiplier = config.get('spatial_group_extent_multiplier', 2.5)
@@ -773,27 +778,35 @@ def form_extent_limited_components_optimized(sources, config, max_extent):
     if len(sources) <= 1:
         return [{'sources': sources}] if sources else []
 
-    # Calculate appropriate search radius for THIS specific group's catalogs
-    search_radius_arcsec = get_catalog_appropriate_radius(sources, config)
+    # Calculate max pair search radius for coarse KD-tree query
+    max_pair_radius_arcsec = get_catalog_appropriate_radius(sources, config)
+    angular_resolutions = config.get('angular_resolutions')
+    multiplier = config.get('search_radius_multiplier', 3.0)
 
     # Convert celestial coordinates to 3D Cartesian for cKDTree
-    cartesian_coords =  build_cartesian_coords(sources)
+    cartesian_coords = build_cartesian_coords(sources)
 
-    # Convert angular radius to chord distance
-    chord_distance = angular_to_chord_distance(search_radius_arcsec)
-
-    # Build spatial tree
+    # Coarse filter: find all pairs within max pair radius
+    max_chord_distance = angular_to_chord_distance(max_pair_radius_arcsec)
     tree = cKDTree(cartesian_coords)
+    all_pairs = tree.query_pairs(max_chord_distance, output_type='ndarray')
 
-    # Find all pairs within search radius - SINGLE C CALL!
-    all_pairs = tree.query_pairs(chord_distance, output_type='ndarray')
-
-    # CRITICAL: Filter to keep only cross-catalog pairs
-    # This prevents same-catalog chains that cause group explosion
+    # Filter: cross-catalog only + per-catalog-pair radius
     if len(all_pairs) > 0:
         catalog_ids = np.array([s['catalog_id'] for s in sources])
         cross_catalog_mask = catalog_ids[all_pairs[:, 0]] != catalog_ids[all_pairs[:, 1]]
         pairs = all_pairs[cross_catalog_mask]
+
+        # Per-pair radius filtering: r_AB = multiplier * sqrt(sigma_A^2 + sigma_B^2)
+        if len(pairs) > 0:
+            res = np.array(angular_resolutions, dtype=np.float64)
+            cat_a = catalog_ids[pairs[:, 0]]
+            cat_b = catalog_ids[pairs[:, 1]]
+            pair_radii = multiplier * np.sqrt(res[cat_a]**2 + res[cat_b]**2)
+            pair_chord_limits = angular_to_chord_distance(pair_radii)
+            actual_chords = np.linalg.norm(
+                cartesian_coords[pairs[:, 0]] - cartesian_coords[pairs[:, 1]], axis=1)
+            pairs = pairs[actual_chords <= pair_chord_limits]
     else:
         pairs = all_pairs
 
@@ -1157,22 +1170,30 @@ def process_pixel_with_spatial_indexing(args):
 
 # ================== BAYESIAN MATCHING ================== 
 def get_catalog_appropriate_radius(sources, config):
-    """Calculate search radius appropriate for the catalogs present in this group"""
+    """Calculate max pair search radius for the catalogs present in this group.
+
+    Uses r = multiplier * sqrt(sigma_1^2 + sigma_2^2) where sigma_1, sigma_2
+    are the two largest angular resolutions among catalogs present.
+    This is the upper bound for any catalog pair in the group.
+    """
     catalog_ids = set(s['catalog_id'] for s in sources)
     angular_resolutions = config.get('angular_resolutions')
+    multiplier = config.get('search_radius_multiplier', 3.0)
 
-    # Find the maximum resolution among catalogs actually present
+    # Collect resolutions for catalogs actually present
     relevant_resolutions = []
     for cat_id in catalog_ids:
         if cat_id < len(angular_resolutions):
             relevant_resolutions.append(angular_resolutions[cat_id])
 
-    if relevant_resolutions:
-        max_relevant = max(relevant_resolutions)
+    if len(relevant_resolutions) >= 2:
+        # Max pair radius: sqrt of two largest resolutions squared
+        relevant_resolutions.sort(reverse=True)
+        return multiplier * math.sqrt(relevant_resolutions[0]**2 + relevant_resolutions[1]**2)
+    elif relevant_resolutions:
+        return multiplier * relevant_resolutions[0]
     else:
-        max_relevant = 1.0  # fallback
-
-    return config['search_radius_multiplier'] * max_relevant
+        return multiplier * 1.0  # fallback
 
 
 def estimate_coverage_adaptive_subdivision(cat_sources, nside):
@@ -1599,7 +1620,7 @@ def generate_all_match_hypotheses(sources: List[Dict], config: Dict) -> List[Dic
 
     # STRATEGY 1: Exhaustive (small groups - always symmetric)
     if n_sources <= exhaustive_threshold:
-        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids)
+        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids, config.get('max_hypotheses_per_group', 100000))
 
     # STRATEGY 2: Symmetric K-NN (large groups)
     else:
@@ -1608,10 +1629,10 @@ def generate_all_match_hypotheses(sources: List[Dict], config: Dict) -> List[Dic
         )
 
 
-def generate_hypotheses_exhaustive(catalog_sources: Dict, catalog_ids: List[int]) -> List[Dict]:
+def generate_hypotheses_exhaustive(catalog_sources: Dict, catalog_ids: List[int], max_hypotheses: int = 100000) -> List[Dict]:
     """
     Exhaustive hypothesis generation - fully symmetric by definition.
-    Generates ALL possible n-way cross-catalog matches.
+    Generates ALL possible n-way cross-catalog matches, up to max_hypotheses.
     """
     all_hypotheses = []
 
@@ -1630,6 +1651,8 @@ def generate_hypotheses_exhaustive(catalog_sources: Dict, catalog_ids: List[int]
                     'n_catalogs': len(catalog_subset),
                 }
                 all_hypotheses.append(hypothesis)
+                if len(all_hypotheses) >= max_hypotheses:
+                    return all_hypotheses
 
     return all_hypotheses
 
@@ -1865,10 +1888,17 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
             catalog_cartesian[cat_id] = cat_coords
 
     # ═══════════════════════════════════════════════════════════════
-    # PRE-COMPUTATION: Search radius (computed ONCE, not per-query)
+    # PRE-COMPUTATION: Per-pair chord distance limits
+    # r_AB = multiplier * sqrt(sigma_A^2 + sigma_B^2)
     # ═══════════════════════════════════════════════════════════════
-    max_search_radius = get_catalog_appropriate_radius(sources, config)
-    max_chord_dist = 2 * np.sin(np.radians(max_search_radius / 3600) / 2)
+    angular_resolutions = config.get('angular_resolutions')
+    multiplier = config.get('search_radius_multiplier', 3.0)
+    pair_chord_limits = {}
+    for cat_a in catalog_ids:
+        for cat_b in catalog_ids:
+            if cat_a != cat_b:
+                r = multiplier * math.sqrt(angular_resolutions[cat_a]**2 + angular_resolutions[cat_b]**2)
+                pair_chord_limits[(cat_a, cat_b)] = angular_to_chord_distance(r)
 
     # ═══════════════════════════════════════════════════════════════
     # PRE-COMPUTATION: Batch KD-tree queries
@@ -1908,13 +1938,16 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
                 distances = distances[:, np.newaxis]
                 indices = indices[:, np.newaxis]
 
+            # Per-pair chord limit for this catalog pair
+            chord_limit = pair_chord_limits[(anchor_cat, other_cat)]
+
             # Build per-anchor matched source lists
             pair_cache = {}
             for anchor_idx in range(n_anchor):
                 dists = distances[anchor_idx]
                 idxs = indices[anchor_idx]
 
-                valid_mask = dists <= max_chord_dist
+                valid_mask = dists <= chord_limit
                 valid_indices = idxs[valid_mask]
 
                 matched = []
@@ -1947,7 +1980,7 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
             continue
 
     if len(sample_B_pos) < 10:
-        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids)[:max_hypotheses]
+        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids, max_hypotheses)
 
     # ═══════════════════════════════════════════════════════════════
     # PASS 2: CALCULATE DYNAMIC THRESHOLD
@@ -2071,7 +2104,7 @@ def generate_hypotheses_smart_selection(sources: List[Dict],
 
     # Small groups: use exhaustive (already symmetric)
     if n_sources <= config.get('hypothesis_exhaustive_threshold', 20):
-        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids)
+        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids, max_hypotheses)
 
     # ═══════════════════════════════════════════════════════════════
     # BUILD KD-TREES (once per catalog)
@@ -2108,14 +2141,12 @@ def generate_hypotheses_smart_selection(sources: List[Dict],
             # Adaptive k based on anchor's position error
             k_hypothesis = get_adaptive_k(anchor_sigma, config)
 
-            # Search radius for this anchor
-            search_radius = get_search_radius_for_anchor(anchor_source, config)
+            # Per-pair search radii computed inside the catalog loop below
+            angular_resolutions = config.get('angular_resolutions')
+            multiplier = config.get('search_radius_multiplier', 3.0)
 
-            # BUG #6 FIX: Check for invalid search radius
-            if not np.isfinite(search_radius) or search_radius <= 0:
-                continue
-
-            max_chord = 2 * np.sin(np.radians(search_radius / 3600) / 2)
+            if not np.isfinite(anchor_sigma) or anchor_sigma <= 0:
+                anchor_sigma = 1.0
 
             # ─────────────────────────────────────────────────────────
             # STEP 1: Query ALL other catalogs, get best match from each
@@ -2137,12 +2168,17 @@ def generate_hypotheses_smart_selection(sources: List[Dict],
                 if k_query == 0:
                     continue
 
+                # Per-pair search radius: r = multiplier * sqrt(sigma_anchor^2 + sigma_other^2)
+                sigma_other = angular_resolutions[other_cat] if other_cat < len(angular_resolutions) else 1.0
+                pair_radius = multiplier * math.sqrt(anchor_sigma**2 + sigma_other**2)
+                pair_chord = angular_to_chord_distance(pair_radius)
+
                 distances, indices = tree.query(anchor_coord, k=k_query)
                 distances = np.atleast_1d(distances)
                 indices = np.atleast_1d(indices)
 
-                # Filter by search radius
-                valid_mask = distances <= max_chord
+                # Filter by per-pair search radius
+                valid_mask = distances <= pair_chord
                 if not np.any(valid_mask):
                     continue
 
@@ -2250,7 +2286,7 @@ def generate_hypotheses_symmetric_knn(sources: List[Dict],
 
     # Small groups: exhaustive
     if n_sources <= config.get('hypothesis_exhaustive_threshold', 20):
-        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids)
+        return generate_hypotheses_exhaustive(catalog_sources, catalog_ids, config.get('max_hypotheses_per_group', 100000))
 
     # Check threshold: do we need smart selection?
     smart_threshold = config.get('smart_catalog_selection_threshold', 6)
@@ -2743,11 +2779,13 @@ def compute_n_distribution_from_random_pairs(catalogs: List[pd.DataFrame],
     cat1_sources = catalogs[cat1_id]
     cat2_sources = catalogs[cat2_id]
 
-    # Get minimum separation for random pairs
+    # Get minimum separation for random pairs (per-pair radius)
     angular_resolutions = config.get('angular_resolutions')
     search_radius_multiplier = config.get('search_radius_multiplier', 2.0)
     random_pair_separation_multiplier = config.get('random_pair_separation_multiplier', 2.5)
-    search_radius_arcsec = search_radius_multiplier * max(angular_resolutions)
+    sigma_1 = angular_resolutions[cat1_id] if cat1_id < len(angular_resolutions) else 1.0
+    sigma_2 = angular_resolutions[cat2_id] if cat2_id < len(angular_resolutions) else 1.0
+    search_radius_arcsec = search_radius_multiplier * math.sqrt(sigma_1**2 + sigma_2**2)
     min_separation = random_pair_separation_multiplier * search_radius_arcsec
 
     print(f"  Generating {max_random_pairs} random pairs")

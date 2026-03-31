@@ -1,5 +1,47 @@
 # LyRA v2.1 Changes Log
 
+## 2026-03-31 - Fix: Per-catalog-pair search radii (replaces global max)
+
+### Problem
+LyRA used a single global search radius `r = multiplier × max(angular_resolutions)` for spatial grouping. When a poorly-localized catalog like SIX (angular_resolution=960") was present among 124 catalogs, this inflated the search radius to 2880" for ALL catalog pairs — even two optical catalogs with sub-arcsec precision. Groups ballooned from 5-10 to 40-100+ sources, hypothesis generation exploded combinatorially (~24× slower), and the pipeline OOM-killed after 7h38m.
+
+### Fix
+Replaced `max(σ)` with per-catalog-pair radii `r_AB = multiplier × sqrt(σ_A² + σ_B²)` in 6 locations:
+
+1. **`get_catalog_appropriate_radius()`** (~line 1159): returns max pair radius (sqrt of two largest σ²) as upper bound for coarse KD-tree queries and buffer zones
+2. **`form_extent_limited_components_optimized()`** (~line 780): added vectorized per-pair filtering after coarse KD-tree `query_pairs()` — computes pair-specific chord limits and actual chord distances, keeps only pairs within their specific radius
+3. **`form_spatial_groups()`** (~line 708): global search radius uses max pair formula instead of `max(σ)`
+4. **`_generate_hypotheses_all_catalogs()`** (~line 1892): pre-computed per-pair chord limit dict replaces single `max_chord_dist`
+5. **`generate_hypotheses_smart_selection()`** (~line 2134): per-catalog pair radius computed in inner loop replaces global `get_search_radius_for_anchor()` max
+6. **`compute_n_distribution_from_random_pairs()`** (~line 2770): pair-specific `sqrt(σ_1² + σ_2²)` for min random pair separation
+
+### Impact
+- No information loss: poorly-localized catalogs still search at full radius for their own pairs
+- For 124-catalog run: optical-optical pairs use r≈6" instead of r=2880", SIX-optical pairs still use r≈2880"
+- S82 test: 62,884 groups, 73,147 matches, 278,686 objects, 1m53s
+
+### Files modified
+- `lyra_main.py`: 6 functions modified + `import math` added
+
+---
+
+## 2026-03-30 - Bug Fix: OOM cap in generate_hypotheses_exhaustive()
+
+### Problem
+`generate_hypotheses_exhaustive()` generated the full Cartesian product of all source combinations with no cap. With 124 catalogs, groups with overlapping catalogs caused combinatorial explosion, consuming all RAM and triggering the OOM killer (signal -9).
+
+The config already defines `max_hypotheses_per_group: 100000` but it was never enforced inside this function — only applied as a post-hoc slice at some call sites (which still generated the full list first).
+
+### Fix
+- Added `max_hypotheses: int = 100000` parameter to `generate_hypotheses_exhaustive()` signature (line 1611)
+- Added early exit inside the innermost loop: `if len(all_hypotheses) >= max_hypotheses: return all_hypotheses` — stops generation immediately, no list built beyond the cap
+- Updated all 4 call sites to pass the config value (lines 1602, 1952, 2076, 2255); removed the now-redundant `[:max_hypotheses]` post-hoc slice at line 1952
+
+### Files modified
+- `lyra_main.py`: 5 locations (function signature + early exit + 4 call sites)
+
+---
+
 ## 2026-03-23 - Feature: Exact coordinate match override
 
 ### Bug fixed
