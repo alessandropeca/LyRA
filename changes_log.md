@@ -1,5 +1,43 @@
 # LyRA v2.1 Changes Log
 
+## 2026-04-01 - Memory optimization: Streaming hypothesis pipeline (OOM fix for 100+ catalogs)
+
+### Problem
+`run_budavari_comprehensive_matching()` held all hypothesis dicts in RAM (~60-70 GB for 105M hypotheses). On a 376 GB server with 8 workers and 123 catalogs, workers forked at peak memory → individual workers reached 132-162 GB RSS → OOM kill cascade.
+
+### Changes to `lyra_main.py`
+
+**`run_lyra_pipeline()`** (line ~3636):
+- Added `del healpix_surface` after `create_all_spatial_groups()` — frees ~10-20 GB before worker fork
+- Added `del spatial_groups` after step 6 — frees after matching
+- Returns `pd.DataFrame` (unified catalog only) instead of tuple with `all_hypotheses_df`
+- Signature changed from `-> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]` to `-> pd.DataFrame`
+
+**`run_budavari_comprehensive_matching()`** (line ~2476): Full streaming rewrite.
+- Phase 1: Worker results streamed to `all_hypotheses.parquet` via `pq.ParquetWriter` as they return. Only lightweight data kept in RAM: `posteriors_list` (float64), `encoded_ids_flat` (int64-encoded source IDs), `offsets` (index into flat array). Source IDs encoded as `catalog_id * 10^9 + source_id`.
+- Phase 2: Lightweight arrays converted to numpy. Greedy global assignment on numpy arrays. Close call set computed during same loop. Peak RAM: ~5 MB for S82, ~4 GB estimated for 100+ catalogs.
+- Phase 3: Selected matches (~73K) read back from parquet in chunks. `match_probability` threshold applied during read-back.
+- Returns `Tuple[set, List[Dict], int]` (close_call_set, selected_matches, n_hypotheses)
+
+**Removed functions:**
+- `solve_global_budavari_assignment()` — greedy selection inlined into streaming pipeline
+- `build_close_call_set()` — close call set computed during greedy loop
+
+**`save_results()`** (line ~3547):
+- Signature: `all_hypotheses_df: pd.DataFrame` → `n_hypotheses: int` (parquet already written during matching)
+- CSV export reads back from parquet in chunks via `pf.iter_batches()`
+
+**`main()`** (line ~3780):
+- `unified_objects, all_hypotheses_df = run_lyra_pipeline(config)` → `unified_objects = run_lyra_pipeline(config)`
+- Error handler uses `traceback.print_exc()` for full stack trace
+
+**New import**: `import pyarrow as pa; import pyarrow.parquet as pq`
+
+### Verification
+S82 dataset: 62,884 groups, 73,149 matches, 278,683 objects, 1m45s. Lightweight selection data: 5 MB in RAM.
+
+---
+
 ## 2026-03-31 - Fix: Per-catalog-pair search radii (replaces global max)
 
 ### Problem

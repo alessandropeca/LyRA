@@ -37,6 +37,8 @@ from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
+import pyarrow as pa
+import pyarrow.parquet as pq
 import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use('Agg')
@@ -2470,66 +2472,92 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     return {'B_pos': B_pos, 'B_phot': B_phot, 'prior': prior, 'B_total': odds, 'match_probability': match_probability}
 
 
-def solve_global_budavari_assignment(all_group_results: List[Tuple]) -> Tuple[List[Dict], List[Dict]]:
-    """Solve global assignment using B&S 2008 posteriors — returns (selected_matches, all_hypotheses)"""
 
-    # Collect all match hypotheses with their posteriors
-    all_hypotheses = []
-    for group_results, null_posterior in all_group_results:
-        for hypothesis in group_results:
-            hypothesis['group_null_posterior'] = null_posterior
-            all_hypotheses.append(hypothesis)
-
-    # Vectorised sort: extract posteriors into numpy array, argsort descending
-    posteriors = np.array([h['posterior_probability'] for h in all_hypotheses], dtype=np.float64)
-    sorted_indices = np.argsort(posteriors)[::-1]
-
-    # Greedy assignment ensuring no source appears in multiple matches
-    selected_matches = []
-    used_sources = set()
-
-    for idx in sorted_indices:
-        hypothesis = all_hypotheses[idx]
-        source_ids = frozenset((s['catalog_id'], s['source_id']) for s in hypothesis['sources'])
-        if not (source_ids & used_sources):
-            hypothesis['globally_selected'] = True
-            selected_matches.append(hypothesis)
-            used_sources.update(source_ids)
-        else:
-            hypothesis['globally_selected'] = False
-
-    return selected_matches, all_hypotheses
-
-
-def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]], 
-                                    config: Dict, 
+def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
+                                    config: Dict,
                                     photometric_distributions: Dict,
                                     pixel_densities: Dict,
-                                    pixel_coverage: Dict) -> Tuple[pd.DataFrame, List[Dict]]:
-    """Parallel comprehensive Bayesian matching"""
+                                    pixel_coverage: Dict) -> Tuple[set, List[Dict], int]:
+    """Parallel comprehensive Bayesian matching with memory-efficient streaming.
+
+    Hypothesis dicts are streamed to parquet as workers return results — only lightweight
+    data (posteriors + encoded source IDs) is kept in RAM for greedy selection.
+    Selected matches are read back from parquet after the greedy loop.
+
+    Peak RAM: ~4 GB for lightweight arrays (vs ~60-70 GB for full hypothesis dicts).
+    """
 
     print("Computing posteriors for all spatial groups...")
 
     # Separate multi-source groups from single-source groups
     multi_source_groups = [(group_id, group) for group_id, group in enumerate(spatial_groups) if len(group) >= 2]
     single_source_groups = [(group_id, group) for group_id, group in enumerate(spatial_groups) if len(group) == 1]
-    
+
     print(f"Found {len(multi_source_groups)} multi-source groups and {len(single_source_groups)} isolated sources")
 
-    # Prepare parallel tasks for multi-source groups only.
-    # Shared objects (config, photometric_distributions, pixel_densities, pixel_coverage)
-    # are passed once per worker via the initializer instead of being pickled into every task.
-    parallel_tasks = [
-        (group_id, group)
-        for group_id, group in multi_source_groups
-    ]
+    parallel_tasks = [(group_id, group) for group_id, group in multi_source_groups]
 
     print(f"Processing {len(parallel_tasks)} multi-source spatial groups with {config.get('n_cpus', 1)} CPU cores...")
 
-    all_group_results = []
+    # ── Phase 1: Stream hypotheses to parquet, keep lightweight data in RAM ──
+    # Encode each (catalog_id, source_id) pair as a single int64 for compact storage.
+    # This reduces per-hypothesis memory from ~170 bytes (Python tuple of ints) to ~24 bytes
+    # (3 int64s in a numpy array).
+    ENCODE_SHIFT = 10**9
 
+    output_dir = Path(config['output_dir'])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    hypotheses_parquet = output_dir / 'all_hypotheses.parquet'
+
+    # Lightweight arrays for greedy selection (numpy-packed after accumulation)
+    posteriors_list = []       # one float per hypothesis
+    encoded_ids_flat = []      # flat list of encoded int64 source IDs (all hypotheses concatenated)
+    offsets = [0]              # offsets[i] = start of hypothesis i's source IDs in encoded_ids_flat
+
+    # Parquet streaming state
+    parquet_writer = None
+    write_buffer = []
+    CHUNK_SIZE = 500_000
+    n_hypotheses = 0
+    parquet_schema = None      # set from first batch; used to coerce subsequent batches
+
+    def _flush_buffer():
+        nonlocal parquet_writer, parquet_schema
+        if not write_buffer:
+            return
+        chunk_df = pd.DataFrame(write_buffer)
+        table = pa.Table.from_pandas(chunk_df, preserve_index=False)
+        if parquet_schema is None:
+            parquet_schema = table.schema
+            parquet_writer = pq.ParquetWriter(str(hypotheses_parquet), parquet_schema)
+        else:
+            table = table.cast(parquet_schema)
+        parquet_writer.write_table(table)
+        write_buffer.clear()
+        del chunk_df, table
+
+    def _accumulate(hypotheses, null_posterior):
+        nonlocal n_hypotheses
+        for hyp in hypotheses:
+            # Lightweight data for greedy selection
+            posteriors_list.append(hyp['posterior_probability'])
+            for s in hyp['sources']:
+                encoded_ids_flat.append(int(s['catalog_id']) * ENCODE_SHIFT + int(s['source_id']))
+            offsets.append(len(encoded_ids_flat))
+
+            # Parquet row — serialize lists to JSON, skip 'sources' key to avoid mutation
+            row = {k: v for k, v in hyp.items() if k != 'sources' and k != 'catalog_ids'}
+            row['sources'] = json.dumps(hyp['sources'])
+            row['catalog_ids'] = json.dumps(hyp['catalog_ids'])
+            row['group_null_posterior'] = null_posterior
+            write_buffer.append(row)
+            n_hypotheses += 1
+
+            if len(write_buffer) >= CHUNK_SIZE:
+                _flush_buffer()
+
+    # Process multi-source groups (parallel or serial)
     if config.get('n_cpus', 1) > 1 and len(parallel_tasks) > 1:
-        # Parallel processing — shared objects loaded once per worker at startup
         chunksize = max(1, len(parallel_tasks) // (config['n_cpus'] * 16))
         with ProcessPoolExecutor(
             max_workers=config['n_cpus'],
@@ -2543,73 +2571,119 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
                 desc="B&S posterior calculation (parallel)"
             ):
                 if result is not None:
-                    all_group_results.append(result)
+                    group_results, null_posterior = result
+                    _accumulate(group_results, null_posterior)
+                    del group_results, result
     else:
-        # Serial processing (fallback) — set worker globals manually
         _init_bayesian_worker(config, photometric_distributions, pixel_densities, pixel_coverage)
         for task in tqdm(parallel_tasks, desc="B&S posterior calculation (serial)"):
             result = process_single_spatial_group(task)
             if result:
-                all_group_results.append(result)
+                group_results, null_posterior = result
+                _accumulate(group_results, null_posterior)
+                del group_results, result
 
-    # Add single-source groups as individual hypotheses (they don't need Bayesian matching)
+    # Add single-source groups as individual hypotheses
     print(f"Adding {len(single_source_groups)} isolated sources as individual hypotheses...")
     for group_id, single_source_group in single_source_groups:
-        source = single_source_group[0]  # Only one source in the group
-        # Create a hypothesis for this isolated source
+        source = single_source_group[0]
         isolated_hypothesis = {
             'group_id': group_id,
             'sources': [source],
             'n_catalogs': 1,
             'catalog_ids': [source['catalog_id']],
-            'B_pos': 1.0,  # No positional uncertainty for single source
-            'B_phot': 1.0,  # No photometric comparison for single source  
-            'prior': 1.0,   # No density prior needed for single source
-            'B_total': 1.0, # Total Bayes factor is 1
-            'posterior_probability': 1.0,  # Certain to be itself
+            'B_pos': 1.0,
+            'B_phot': 1.0,
+            'prior': 1.0,
+            'B_total': 1.0,
+            'posterior_probability': 1.0,
             'match_probability': 1.0,
             'log_posterior': 0.0,
             'posterior_odds': 1.0,
             'rank': 1,
             'is_best_match': True,
-            'globally_selected': True,  # Always selected (no competition)
-            'max_separation': 0.0  # No separation for single source
+            'max_separation': 0.0,
+            'group_size': 1,
         }
-        all_group_results.append(([isolated_hypothesis], 0.0))  # 0.0 null posterior for single sources
+        _accumulate([isolated_hypothesis], 0.0)
 
-    # Solve global assignment — also returns flat all_hypotheses list (avoids double traversal)
+    _flush_buffer()
+    if parquet_writer is not None:
+        parquet_writer.close()
+
+    print(f"Streamed {n_hypotheses} hypotheses to {hypotheses_parquet}")
+
+    # Convert lightweight data to numpy for memory-efficient greedy selection
+    posteriors_arr = np.array(posteriors_list, dtype=np.float64)
+    encoded_arr = np.array(encoded_ids_flat, dtype=np.int64)
+    offsets_arr = np.array(offsets, dtype=np.int64)
+    del posteriors_list, encoded_ids_flat, offsets
+
+    mem_mb = (posteriors_arr.nbytes + encoded_arr.nbytes + offsets_arr.nbytes) / 1e6
+    print(f"Lightweight selection data: {mem_mb:.0f} MB in RAM")
+
+    # ── Phase 2: Greedy global assignment on lightweight data ──
     print("Solving global source assignment...")
-    selected_matches, all_hypotheses = solve_global_budavari_assignment(all_group_results)
+    sorted_indices = np.argsort(posteriors_arr)[::-1]
 
-    print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} matches after global assignment")
-
-    # Apply threshold using match_probability (= B_total/(1+B_total)), not group-normalized
-    # posterior_probability. Group-normalized posteriors are suppressed when a dominant
-    # hypothesis (high B_total) is present — valid non-overlapping sub-matches get pushed
-    # to near-zero even though their absolute match quality is high. match_probability is
-    # group-independent and correctly reflects the quality of each individual match.
+    selected_global_indices = []
+    used_sources = set()
+    close_call_set = set()
     posterior_threshold = config.get('posterior_probability_threshold', 0.05)
 
-    if posterior_threshold > 0:
-        matches_before_filter = len(selected_matches)
-        selected_matches = [
-            m for m in selected_matches
-            if m.get('match_probability', 0) >= posterior_threshold
-        ]
-        matches_after_filter = len(selected_matches)
-        print(f"Applied match_probability threshold {posterior_threshold}: {matches_before_filter} -> {matches_after_filter} matches")
+    for rank in range(len(sorted_indices)):
+        idx = int(sorted_indices[rank])
+        posterior = posteriors_arr[idx]
+        start, end = int(offsets_arr[idx]), int(offsets_arr[idx + 1])
+        src_ids = encoded_arr[start:end].tolist()
 
-    print(f"Generated {len(all_hypotheses)} total hypotheses, selected {len(selected_matches)} non-overlapping matches")
+        # Close call tracking: all hypotheses below threshold (for UNSURE flagging)
+        if posterior < posterior_threshold:
+            for sid in src_ids:
+                close_call_set.add((sid // ENCODE_SHIFT, sid % ENCODE_SHIFT))
 
-    # Serialize sources column to JSON strings before DataFrame construction so parquet
-    # stores it as a native string column instead of slow/large Python object blobs.
-    # selected_matches retains list sources for create_unified_catalog.
-    all_hypotheses_df = pd.DataFrame(all_hypotheses)
-    if 'sources' in all_hypotheses_df.columns:
-        all_hypotheses_df['sources'] = all_hypotheses_df['sources'].apply(
-            lambda s: json.dumps(s) if isinstance(s, list) else s
-        )
-    return all_hypotheses_df, selected_matches
+        # Greedy conflict check (single-source hypotheses never conflict)
+        if len(src_ids) > 1:
+            if any(s in used_sources for s in src_ids):
+                continue
+            used_sources.update(src_ids)
+
+        selected_global_indices.append(idx)
+
+    del posteriors_arr, sorted_indices, encoded_arr, offsets_arr, used_sources
+    print(f"Selected {len(selected_global_indices)} matches after global assignment")
+
+    # ── Phase 3: Read back selected matches from parquet ──
+    selected_set = set(selected_global_indices)
+    del selected_global_indices
+
+    selected_matches = []
+    pf = pq.ParquetFile(str(hypotheses_parquet))
+    row_offset = 0
+    for batch in pf.iter_batches(batch_size=CHUNK_SIZE):
+        batch_len = batch.num_rows
+        batch_end = row_offset + batch_len
+        # Find selected indices in this batch
+        local_indices = [i - row_offset for i in range(row_offset, batch_end) if i in selected_set]
+        if local_indices:
+            df = batch.to_pandas()
+            for local_idx in local_indices:
+                row = df.iloc[local_idx].to_dict()
+                # Apply match_probability threshold (group-independent quality metric)
+                if row.get('match_probability', 0) >= posterior_threshold:
+                    if isinstance(row.get('sources'), str):
+                        row['sources'] = json.loads(row['sources'])
+                    if isinstance(row.get('catalog_ids'), str):
+                        row['catalog_ids'] = json.loads(row['catalog_ids'])
+                    selected_matches.append(row)
+            del df
+        row_offset += batch_len
+
+    del selected_set
+
+    print(f"After match_probability threshold {posterior_threshold}: {len(selected_matches)} matches")
+
+    return close_call_set, selected_matches, n_hypotheses
 
 
 def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict]) -> List[Dict]:
@@ -3258,43 +3332,6 @@ def assign_quality_tier(posterior: float, n_way: int) -> str:
         return "POSSIBLE"
 
 
-def build_close_call_set(all_hypotheses_df: pd.DataFrame, threshold: float = 0.1) -> set:
-    """
-    Build a set of sources that had rejected matches (posterior < threshold).
-
-    For sources that end up unmatched, this allows flagging those that had potential matches
-    below the threshold as 'UNSURE'. Details can be recovered from all_hypotheses.csv.
-
-    Args:
-        all_hypotheses_df: DataFrame with all generated hypotheses
-        threshold: Main posterior threshold (matches below this are rejected)
-
-    Returns:
-        Set of (catalog_id, source_id) tuples for sources with rejected matches
-    """
-    if all_hypotheses_df is None or len(all_hypotheses_df) == 0:
-        return set()
-
-    # Find all rejected hypotheses: posterior < threshold
-    close_calls = all_hypotheses_df[
-        all_hypotheses_df['posterior_probability'] < threshold
-    ]
-
-    if len(close_calls) == 0:
-        return set()
-
-    # Build set of sources that had rejected matches
-    close_call_set = set()
-
-    for sources in close_calls['sources'].values:
-        if isinstance(sources, str):
-            sources = json.loads(sources)
-        for source in sources:
-            close_call_set.add((int(source['catalog_id']),
-                                int(source.get('source_id', source.get('original_index', -1)))))
-
-    return close_call_set
-
 
 def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], config: Dict,
                            close_call_set: set = None, real_id_map: dict = None,
@@ -3529,8 +3566,12 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
     return pd.DataFrame(unified_rows)
 
 
-def save_results(unified_catalog: pd.DataFrame, all_hypotheses_df: pd.DataFrame, config: Dict, log_conversions: List[str] = None):
-    """Save unified catalog and all hypotheses (Parquet primary, optional CSV)"""
+def save_results(unified_catalog: pd.DataFrame, n_hypotheses: int, config: Dict, log_conversions: List[str] = None):
+    """Save unified catalog (Parquet primary, optional CSV).
+
+    Note: all_hypotheses.parquet is now written during matching (streamed in chunks)
+    to avoid holding 105M+ dicts and a DataFrame simultaneously in RAM.
+    """
     output_dir = Path(config['output_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3547,18 +3588,20 @@ def save_results(unified_catalog: pd.DataFrame, all_hypotheses_df: pd.DataFrame,
         unified_catalog.to_csv(catalog_csv, index=False)
         print(f"Saved CSV copy to {catalog_csv}")
 
-    # Save all hypotheses for detailed analysis (Parquet primary)
-    if all_hypotheses_df is not None and len(all_hypotheses_df) > 0:
-        hypotheses_parquet = output_dir / 'all_hypotheses.parquet'
-        all_hypotheses_df.to_parquet(hypotheses_parquet, index=False)
-        print(f"Saved {len(all_hypotheses_df)} match hypotheses to {hypotheses_parquet}")
-
-        # Optional CSV export — use export_hypotheses_csv to control independently of
-        # lyra_catalog.csv (set export_hypotheses_csv: false in config to skip large files)
+    # Optional CSV export for hypotheses — read back from parquet if needed
+    hypotheses_parquet = output_dir / 'all_hypotheses.parquet'
+    if hypotheses_parquet.exists():
         export_hypotheses_csv = config.get('export_hypotheses_csv', export_csv)
         if export_hypotheses_csv:
             hypotheses_csv = output_dir / 'all_hypotheses.csv'
-            all_hypotheses_df.to_csv(hypotheses_csv, index=False)
+            # Read and convert in chunks to avoid OOM
+            pf = pq.ParquetFile(str(hypotheses_parquet))
+            first_chunk = True
+            for batch in pf.iter_batches(batch_size=500_000):
+                chunk_df = batch.to_pandas()
+                chunk_df.to_csv(hypotheses_csv, index=False, mode='w' if first_chunk else 'a',
+                                header=first_chunk)
+                first_chunk = False
             print(f"Saved CSV copy to {hypotheses_csv}")
         elif export_csv:
             print(f"Skipped all_hypotheses.csv (export_hypotheses_csv: false) — use parquet")
@@ -3574,8 +3617,8 @@ def save_results(unified_catalog: pd.DataFrame, all_hypotheses_df: pd.DataFrame,
         f.write(f"Cross-catalog matches: {n_matches}\n")
         f.write(f"Isolated sources: {n_isolated}\n")
         f.write(f"Match rate: {n_matches/len(unified_catalog)*100:.1f}%\n")
-        if all_hypotheses_df is not None:
-            f.write(f"Total hypotheses generated: {len(all_hypotheses_df)}\n")
+        if n_hypotheses > 0:
+            f.write(f"Total hypotheses generated: {n_hypotheses}\n")
         if log_conversions:
           f.write(f"\nMagnitude Log Conversions:\n")
           for conversion in log_conversions:
@@ -3586,7 +3629,7 @@ def save_results(unified_catalog: pd.DataFrame, all_hypotheses_df: pd.DataFrame,
 
 # ================== MAIN PIPELINE ================== 
 
-def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     """Run complete LyRA matching pipeline"""
     print(f"\n{'='*60}")
     print(f"LyRA v2.1 - Bayesian Multi-Catalog Matching")
@@ -3624,7 +3667,8 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     # Step 4: Create spatial groups
     print("\n4. Creating spatial groups...")
     spatial_groups = create_all_spatial_groups(healpix_surface, config)
-    print(f"Created {len(spatial_groups)} spatial groups ✅") 
+    print(f"Created {len(spatial_groups)} spatial groups ✅")
+    del healpix_surface  # Free before worker fork — no longer needed after spatial groups are built
 
     # Step 5: Pre-compute photometric distributions
     print("\n5. Pre-computing photometric distributions...")
@@ -3633,9 +3677,11 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     save_diagnostics_and_plots(config, photometric_distributions, spatial_groups, catalogs)
  
     # Step 6: Bayesian matching
-    print("\n6. Running Bayesian matching...") 
-    all_hypotheses_df, bayesian_matches = run_budavari_comprehensive_matching(spatial_groups, config, photometric_distributions, pixel_densities, pixel_coverage)
-    # Resolve overlapping sources from extent-limited grouping  
+    print("\n6. Running Bayesian matching...")
+    close_call_set, bayesian_matches, n_hypotheses = run_budavari_comprehensive_matching(
+        spatial_groups, config, photometric_distributions, pixel_densities, pixel_coverage)
+    del spatial_groups  # Free after matching — no longer needed
+    # Resolve overlapping sources from extent-limited grouping
     selected_matches = resolve_overlapping_matches(bayesian_matches)
 
     # Step 7: Collect unmatched sources
@@ -3645,15 +3691,13 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
 
     # Step 8: Generate outputs
     print("\n8. Generating unified catalog...")
-    # Build close-call set for flagging unmatched sources with rejected matches
-    threshold = config.get('posterior_probability_threshold', 0.1)
-    close_call_set = build_close_call_set(all_hypotheses_df, threshold=threshold)
+    # close_call_set was computed during global assignment (no separate scan needed)
     if close_call_set:
-        print(f"  Found {len(close_call_set)} sources with rejected matches (p < {threshold})")
+        print(f"  Found {len(close_call_set)} sources with rejected matches")
     unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set, real_id_map, log10_converted_columns)
     print(f"Created unified catalog with {len(unified_catalog)} objects")
     print("\nSaving results...")
-    save_results(unified_catalog, all_hypotheses_df, config, log_conversions)
+    save_results(unified_catalog, n_hypotheses, config, log_conversions)
     
     end_time = time.time()
     elapsed_time = end_time - start_time
@@ -3667,7 +3711,7 @@ def run_lyra_pipeline(config: Dict) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Data
     print(f"Results saved to: {config['output_dir']}")
     print(f"{'='*60}")
     
-    return unified_catalog, all_hypotheses_df
+    return unified_catalog
 
 
 def resolve_overlapping_matches(all_matches):
@@ -3729,8 +3773,9 @@ def main():
     
     # Run pipeline
     try:
-        unified_objects, all_hypotheses_df = run_lyra_pipeline(config)
+        unified_objects = run_lyra_pipeline(config)
     except Exception as e:
+        traceback.print_exc()
         print(f"Error: {e}")
         sys.exit(1)
 
