@@ -1,5 +1,85 @@
 # LyRA v2.1 Changes Log
 
+## 2026-04-02 - Memory optimization: Serialize shared dicts to disk + binary accumulator temp files
+
+### Problem
+After the chunked-matching rewrite (2026-04-01), the parent process still held ~100 GB of read-only data (photometric_distributions, pixel_densities, pixel_coverage) in RAM during the B&S matching phase. When workers were forked via `ProcessPoolExecutor`, Python's reference counting caused copy-on-write (COW) page duplication on every dict lookup, inflating physical RAM by tens of GB per worker. The in-memory accumulator lists (posteriors_list, encoded_ids_flat, offsets) also grew ~10-14 GB across 87 chunks, adding to the parent's private pages.
+
+### Changes to `lyra_main.py`
+
+**1. Serialize shared dicts before forking** (`run_lyra_pipeline`):
+- After serializing spatial groups to chunks, the 3 shared dicts are pickled to `lyra_shared_*/shared_data.pkl` via `pickle.dump(..., protocol=4)`
+- `del photometric_distributions, pixel_densities, pixel_coverage` + `gc.collect()` frees ~100 GB from the parent before `ProcessPoolExecutor` is created
+- Temp file cleaned up with `shutil.rmtree` after matching completes
+
+**2. Worker loads from disk independently** (`_init_bayesian_worker`):
+- Signature changed: `(config, photometric_distributions, pixel_densities, pixel_coverage)` → `(config, shared_data_path)`
+- Each worker opens and unpickles the shared file independently — no COW entanglement, no refcount page faults
+- `del shared` frees the intermediate dict after globals are set
+
+**3. Binary temp files for accumulators** (`run_budavari_comprehensive_matching`):
+- `posteriors_list`, `encoded_ids_flat`, `offsets` Python lists replaced with `struct.pack` writes to binary temp files (`lyra_accum_*/`)
+- `struct.pack('d', ...)` for float64 posteriors, `struct.pack('q', ...)` for int64 encoded IDs and offsets
+- After all chunks processed: files closed, data read back via `np.fromfile` with matching dtypes, temp dir removed
+- Parquet writer and binary files now closed inside `finally` block — no resource leaks on error path
+
+**4. Cleanup + bug fixes** (`run_lyra_pipeline`, `run_budavari_comprehensive_matching`):
+- `del chunk` guarded by `if group_chunk_paths:` — prevents `NameError` if `spatial_groups` is empty
+- `shutil` moved to top-level import, 3 inline `import shutil` removed
+
+### Memory impact
+- Parent RAM during B&S: ~196 GB → ~80-100 GB (shared dicts freed)
+- Accumulator lists: ~10-14 GB growing → ~0 GB (on disk)
+- Workers: own clean copy per worker, no COW inflation
+- Estimated total at peak (8 workers): ~310-320 GB → ~180-220 GB
+
+### Results (S82 verified)
+62,884 groups, 73,147 matches, ~278,685 objects — identical to previous run.
+
+---
+
+## 2026-04-01 - Memory optimization: Chunked matching pipeline + memory safety (OOM fix for 100+ catalogs, part 2)
+
+### Problem
+With 123 catalogs, the pipeline held ~3M spatial groups as Python dicts (~40-60 GB) + 123 catalog DataFrames (~20 GB) simultaneously in the main process. When `ProcessPoolExecutor` forks workers, total peak RAM exceeded 376 GB, triggering OOM kills and leaving orphaned worker processes.
+
+### Changes to `lyra_main.py`
+
+**1. Catalog DataFrame caching** (`run_lyra_pipeline`):
+- After Step 5 (photometric distributions), catalogs are saved to temp parquet files via `tempfile.mkdtemp()`
+- `del catalogs` frees ~20 GB before worker fork
+- Catalogs reloaded from temp cache at Step 7 (unmatched source collection), then temp files cleaned up
+
+**2. Chunked spatial group processing** (`run_lyra_pipeline` + `run_budavari_comprehensive_matching`):
+- After Step 5, spatial groups serialized to pickle chunk files (default 50K groups per chunk via `matching_chunk_size` config)
+- `del spatial_groups` frees ~40-60 GB before worker fork
+- `run_budavari_comprehensive_matching()` signature changed: `spatial_groups: List` → `group_chunk_paths: List[str]`
+- Single `ProcessPoolExecutor` created once; chunks loaded/processed/freed one at a time
+- Peak RAM during matching: ~1-2 GB per group chunk + ~4 GB for lightweight selection arrays (vs ~40-60 GB before)
+
+**3. Memory guard** (`MemoryGuard` class):
+- Monitoring thread polls `/proc/meminfo` every 5s on Linux (disabled on macOS)
+- If available RAM drops below threshold (`memory_guard_gb` config, default 20 GB), sets `triggered` event
+- Matching loop checks `triggered` between chunks and stops gracefully — no SIGKILL, no orphans
+- Configurable via `memory_guard_gb` in `config.yaml`
+
+**4. Orphan worker protection** (`_set_pdeathsig()` + `_init_bayesian_worker()`):
+- New `_set_pdeathsig()` function: calls `prctl(PR_SET_PDEATHSIG, SIGTERM)` via ctypes on Linux
+- Kernel auto-terminates worker processes if parent dies unexpectedly
+- Applied to all 3 `ProcessPoolExecutor` sites: catalog processing, spatial grouping, Bayesian matching
+- No-op on macOS (best-effort, non-critical)
+
+**New imports**: `import tempfile`, `import pickle`, `import threading`
+
+**New config options**:
+- `matching_chunk_size: 50000` — number of spatial groups per chunk file (default 50K)
+- `memory_guard_gb: 20.0` — minimum available RAM in GB before graceful shutdown (default 20)
+
+### Verification
+S82 dataset: 62,884 groups, 73,148 matches, 278,684 objects, 1m45.8s. 2 chunks (50K + 12.8K), 5 MB lightweight data. Results identical to pre-change baseline.
+
+---
+
 ## 2026-04-01 - Memory optimization: Streaming hypothesis pipeline (OOM fix for 100+ catalogs)
 
 ### Problem
@@ -155,7 +235,7 @@ Concrete example: dominant B_total = 3.36e68, secondary {A,B} B_total = 5.5e8:
 - `match_probability` of {A,B} = 5.5e8 / (5.5e8+1) ≈ 0.9998 → correctly passes
 
 This explains the 1,208 KQCG/WISEA pairs that were observed as `group_id=-1` singletons
-in the AGNDB pipeline despite having identical RA/DEC coordinates. The pairs landed in
+in the AGN-DB pipeline despite having identical RA/DEC coordinates. The pairs landed in
 large spatial groups dominated by genuine multi-catalog AGN matches; the greedy resolver
 correctly selected {A,B} as a non-overlapping secondary match, but the post-hoc threshold
 then removed it.

@@ -32,7 +32,12 @@ from tqdm import tqdm
 from concurrent.futures import ProcessPoolExecutor
 import random
 import traceback
+import tempfile
+import pickle
 import select
+import gc
+import struct
+import shutil
 from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -683,7 +688,7 @@ def create_healpix_surface(catalogs: List[pd.DataFrame], nside: int, config: Dic
         surfaces = [process_catalog(cat, nside, config, source_dtype) for cat in tqdm(catalogs, desc="Processing catalogs (serial)")]
     else:
         worker = partial(process_catalog, nside=nside, config=config, source_dtype=source_dtype)
-        with ProcessPoolExecutor(max_workers=max_cpus) as executor:
+        with ProcessPoolExecutor(max_workers=max_cpus, initializer=_set_pdeathsig) as executor:
             surfaces = list(tqdm(executor.map(worker, catalogs), total=len(catalogs), desc="Processing catalogs (parallel)"))
 
     # Merge structured arrays efficiently
@@ -1133,7 +1138,7 @@ def create_all_spatial_groups(healpix_surface: Dict[int, np.ndarray], config: Di
             pixel_tasks.append((pixel_id, pixel_sources_array, extended_sources, config))
 
         chunksize = max(1, len(pixel_tasks) // (config['n_cpus'] * 16))
-        with ProcessPoolExecutor(max_workers=config['n_cpus']) as executor:
+        with ProcessPoolExecutor(max_workers=config['n_cpus'], initializer=_set_pdeathsig) as executor:
             for pixel_groups in tqdm(
                 executor.map(process_pixel_with_spatial_indexing, pixel_tasks,
                              chunksize=chunksize),
@@ -1543,18 +1548,33 @@ def calculate_max_separation_streaming(sources: List[Dict]) -> float:
 
 
 
-def _init_bayesian_worker(config, photometric_distributions, pixel_densities, pixel_coverage):
-    """Worker initializer: load shared read-only objects once per worker process."""
+def _set_pdeathsig():
+    """Set PR_SET_PDEATHSIG so worker auto-terminates if parent dies (Linux only)."""
+    if sys.platform == 'linux':
+        try:
+            import ctypes
+            import signal
+            ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)
+        except Exception:
+            pass
+
+
+def _init_bayesian_worker(config, shared_data_path):
+    """Worker initializer: load shared read-only objects from disk (each worker gets its own copy)."""
     global _bayesian_worker_config, _bayesian_worker_photometric_distributions
     global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage
     global _worker_omega, _worker_log_omega_4pi
     _bayesian_worker_config = config
-    _bayesian_worker_photometric_distributions = photometric_distributions
-    _bayesian_worker_pixel_densities = pixel_densities
-    _bayesian_worker_pixel_coverage = pixel_coverage
+    with open(shared_data_path, 'rb') as f:
+        shared = pickle.load(f)
+    _bayesian_worker_photometric_distributions = shared['photometric_distributions']
+    _bayesian_worker_pixel_densities = shared['pixel_densities']
+    _bayesian_worker_pixel_coverage = shared['pixel_coverage']
+    del shared
     nside = config['healpix_nside']
     _worker_omega = 4 * np.pi / (12 * nside ** 2)
     _worker_log_omega_4pi = np.log(_worker_omega / (4 * np.pi))
+    _set_pdeathsig()
 
 
 def process_single_spatial_group(args):
@@ -2472,52 +2492,91 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     return {'B_pos': B_pos, 'B_phot': B_phot, 'prior': prior, 'B_total': odds, 'match_probability': match_probability}
 
 
+import threading
 
-def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
+class MemoryGuard:
+    """Monitor available RAM and signal when it drops below a threshold.
+
+    Uses /proc/meminfo on Linux; disabled on other platforms.
+    Runs a lightweight polling thread that checks every `interval` seconds.
+    """
+
+    def __init__(self, min_available_gb: float = 20.0, interval: float = 5.0):
+        self.min_available_bytes = int(min_available_gb * 1024**3)
+        self.interval = interval
+        self.triggered = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+        self._available = sys.platform == 'linux'
+
+    def start(self):
+        if not self._available:
+            return
+        self._thread = threading.Thread(target=self._monitor, daemon=True)
+        self._thread.start()
+        print(f"  Memory guard active: will pause if available RAM < {self.min_available_bytes / 1024**3:.0f} GB")
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _get_available_memory(self) -> int:
+        try:
+            with open('/proc/meminfo', 'r') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        return int(line.split()[1]) * 1024  # kB → bytes
+        except (IOError, ValueError):
+            pass
+        return self.min_available_bytes + 1  # safe fallback
+
+    def _monitor(self):
+        while not self._stop.is_set():
+            avail = self._get_available_memory()
+            if avail < self.min_available_bytes:
+                avail_gb = avail / 1024**3
+                print(f"\n⚠ MEMORY GUARD: available RAM {avail_gb:.1f} GB < {self.min_available_bytes / 1024**3:.0f} GB threshold — pausing after current chunk")
+                self.triggered.set()
+                return
+            self._stop.wait(self.interval)
+
+
+def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                                     config: Dict,
-                                    photometric_distributions: Dict,
-                                    pixel_densities: Dict,
-                                    pixel_coverage: Dict) -> Tuple[set, List[Dict], int]:
-    """Parallel comprehensive Bayesian matching with memory-efficient streaming.
+                                    shared_data_path: str) -> Tuple[set, List[Dict], int]:
+    """Parallel comprehensive Bayesian matching with memory-efficient chunked streaming.
 
-    Hypothesis dicts are streamed to parquet as workers return results — only lightweight
-    data (posteriors + encoded source IDs) is kept in RAM for greedy selection.
-    Selected matches are read back from parquet after the greedy loop.
+    Spatial groups are loaded from disk one chunk at a time — only one chunk's worth of
+    groups (~1-2 GB) is in RAM during processing. Hypothesis dicts are streamed to parquet
+    as workers return results; only lightweight data (posteriors + encoded source IDs) is
+    kept in RAM for greedy selection.
 
-    Peak RAM: ~4 GB for lightweight arrays (vs ~60-70 GB for full hypothesis dicts).
+    Peak RAM: ~1-2 GB per group chunk + ~4 GB for lightweight arrays.
     """
 
     print("Computing posteriors for all spatial groups...")
-
-    # Separate multi-source groups from single-source groups
-    multi_source_groups = [(group_id, group) for group_id, group in enumerate(spatial_groups) if len(group) >= 2]
-    single_source_groups = [(group_id, group) for group_id, group in enumerate(spatial_groups) if len(group) == 1]
-
-    print(f"Found {len(multi_source_groups)} multi-source groups and {len(single_source_groups)} isolated sources")
-
-    parallel_tasks = [(group_id, group) for group_id, group in multi_source_groups]
-
-    print(f"Processing {len(parallel_tasks)} multi-source spatial groups with {config.get('n_cpus', 1)} CPU cores...")
+    n_cpus = config.get('n_cpus', 1)
 
     # ── Phase 1: Stream hypotheses to parquet, keep lightweight data in RAM ──
-    # Encode each (catalog_id, source_id) pair as a single int64 for compact storage.
-    # This reduces per-hypothesis memory from ~170 bytes (Python tuple of ints) to ~24 bytes
-    # (3 int64s in a numpy array).
     ENCODE_SHIFT = 10**9
 
     output_dir = Path(config['output_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
     hypotheses_parquet = output_dir / 'all_hypotheses.parquet'
 
-    # Lightweight arrays for greedy selection (numpy-packed after accumulation)
-    posteriors_list = []       # one float per hypothesis
-    encoded_ids_flat = []      # flat list of encoded int64 source IDs (all hypotheses concatenated)
-    offsets = [0]              # offsets[i] = start of hypothesis i's source IDs in encoded_ids_flat
+    # Binary temp files for greedy selection — avoids growing Python lists in parent RAM
+    accum_dir = tempfile.mkdtemp(prefix='lyra_accum_')
+    posteriors_file = open(os.path.join(accum_dir, 'posteriors.bin'), 'wb')
+    encoded_ids_file = open(os.path.join(accum_dir, 'encoded_ids.bin'), 'wb')
+    offsets_file = open(os.path.join(accum_dir, 'offsets.bin'), 'wb')
+    offsets_file.write(struct.pack('q', 0))  # initial offset = 0
+    encoded_ids_count = 0  # running count of encoded IDs written
 
     # Parquet streaming state
     parquet_writer = None
     write_buffer = []
-    CHUNK_SIZE = 500_000
+    PARQUET_FLUSH_SIZE = 500_000
     n_hypotheses = 0
     parquet_schema = None      # set from first batch; used to coerce subsequent batches
 
@@ -2537,13 +2596,14 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
         del chunk_df, table
 
     def _accumulate(hypotheses, null_posterior):
-        nonlocal n_hypotheses
+        nonlocal n_hypotheses, encoded_ids_count
         for hyp in hypotheses:
-            # Lightweight data for greedy selection
-            posteriors_list.append(hyp['posterior_probability'])
+            # Binary temp files for greedy selection
+            posteriors_file.write(struct.pack('d', hyp['posterior_probability']))
             for s in hyp['sources']:
-                encoded_ids_flat.append(int(s['catalog_id']) * ENCODE_SHIFT + int(s['source_id']))
-            offsets.append(len(encoded_ids_flat))
+                encoded_ids_file.write(struct.pack('q', int(s['catalog_id']) * ENCODE_SHIFT + int(s['source_id'])))
+                encoded_ids_count += 1
+            offsets_file.write(struct.pack('q', encoded_ids_count))
 
             # Parquet row — serialize lists to JSON, skip 'sources' key to avoid mutation
             row = {k: v for k, v in hyp.items() if k != 'sources' and k != 'catalog_ids'}
@@ -2553,71 +2613,126 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
             write_buffer.append(row)
             n_hypotheses += 1
 
-            if len(write_buffer) >= CHUNK_SIZE:
+            if len(write_buffer) >= PARQUET_FLUSH_SIZE:
                 _flush_buffer()
 
-    # Process multi-source groups (parallel or serial)
-    if config.get('n_cpus', 1) > 1 and len(parallel_tasks) > 1:
-        chunksize = max(1, len(parallel_tasks) // (config['n_cpus'] * 16))
-        with ProcessPoolExecutor(
-            max_workers=config['n_cpus'],
+    # Process chunks — one executor for all chunks, one chunk loaded at a time
+    total_multi = 0
+    total_single = 0
+    use_parallel = n_cpus > 1
+
+    # Memory guard — graceful shutdown if available RAM drops below threshold
+    mem_guard_gb = config.get('memory_guard_gb', 20.0)
+    mem_guard = MemoryGuard(min_available_gb=mem_guard_gb)
+    mem_guard.start()
+
+    if use_parallel:
+        executor = ProcessPoolExecutor(
+            max_workers=n_cpus,
             initializer=_init_bayesian_worker,
-            initargs=(config, photometric_distributions, pixel_densities, pixel_coverage)
-        ) as executor:
-            for result in tqdm(
-                executor.map(process_single_spatial_group, parallel_tasks,
-                             chunksize=chunksize),
-                total=len(parallel_tasks),
-                desc="B&S posterior calculation (parallel)"
-            ):
-                if result is not None:
-                    group_results, null_posterior = result
-                    _accumulate(group_results, null_posterior)
-                    del group_results, result
+            initargs=(config, shared_data_path)
+        )
     else:
-        _init_bayesian_worker(config, photometric_distributions, pixel_densities, pixel_coverage)
-        for task in tqdm(parallel_tasks, desc="B&S posterior calculation (serial)"):
-            result = process_single_spatial_group(task)
-            if result:
-                group_results, null_posterior = result
-                _accumulate(group_results, null_posterior)
-                del group_results, result
+        _init_bayesian_worker(config, shared_data_path)
+        executor = None
 
-    # Add single-source groups as individual hypotheses
-    print(f"Adding {len(single_source_groups)} isolated sources as individual hypotheses...")
-    for group_id, single_source_group in single_source_groups:
-        source = single_source_group[0]
-        isolated_hypothesis = {
-            'group_id': group_id,
-            'sources': [source],
-            'n_catalogs': 1,
-            'catalog_ids': [source['catalog_id']],
-            'B_pos': 1.0,
-            'B_phot': 1.0,
-            'prior': 1.0,
-            'B_total': 1.0,
-            'posterior_probability': 1.0,
-            'match_probability': 1.0,
-            'log_posterior': 0.0,
-            'posterior_odds': 1.0,
-            'rank': 1,
-            'is_best_match': True,
-            'max_separation': 0.0,
-            'group_size': 1,
-        }
-        _accumulate([isolated_hypothesis], 0.0)
+    try:
+        for chunk_idx, chunk_path in enumerate(group_chunk_paths):
+            # Check memory guard between chunks
+            if mem_guard.triggered.is_set():
+                remaining = len(group_chunk_paths) - chunk_idx
+                print(f"⚠ Memory guard triggered — stopping gracefully with {remaining} chunks remaining")
+                print(f"  Processed {total_multi} multi + {total_single} single groups before stopping")
+                break
+            # Load one chunk from disk
+            with open(chunk_path, 'rb') as f:
+                chunk_groups = pickle.load(f)
 
-    _flush_buffer()
-    if parquet_writer is not None:
-        parquet_writer.close()
+            # Split into multi-source and single-source groups
+            multi_tasks = [(gid, g) for gid, g in chunk_groups if len(g) >= 2]
+            single_groups = [(gid, g) for gid, g in chunk_groups if len(g) == 1]
+            del chunk_groups
 
+            chunk_label = f"Chunk {chunk_idx + 1}/{len(group_chunk_paths)}"
+
+            # Process multi-source groups
+            if multi_tasks:
+                if use_parallel:
+                    chunksize = max(1, len(multi_tasks) // (n_cpus * 16))
+                    for result in tqdm(
+                        executor.map(process_single_spatial_group, multi_tasks,
+                                     chunksize=chunksize),
+                        total=len(multi_tasks),
+                        desc=f"B&S {chunk_label} (parallel)"
+                    ):
+                        if result is not None:
+                            group_results, null_posterior = result
+                            _accumulate(group_results, null_posterior)
+                            del group_results, result
+                else:
+                    for task in tqdm(multi_tasks, desc=f"B&S {chunk_label} (serial)"):
+                        result = process_single_spatial_group(task)
+                        if result:
+                            group_results, null_posterior = result
+                            _accumulate(group_results, null_posterior)
+                            del group_results, result
+
+            # Process single-source groups (no parallelism needed — trivial)
+            for group_id, single_source_group in single_groups:
+                source = single_source_group[0]
+                isolated_hypothesis = {
+                    'group_id': group_id,
+                    'sources': [source],
+                    'n_catalogs': 1,
+                    'catalog_ids': [source['catalog_id']],
+                    'B_pos': 1.0,
+                    'B_phot': 1.0,
+                    'prior': 1.0,
+                    'B_total': 1.0,
+                    'posterior_probability': 1.0,
+                    'match_probability': 1.0,
+                    'log_posterior': 0.0,
+                    'posterior_odds': 1.0,
+                    'rank': 1,
+                    'is_best_match': True,
+                    'max_separation': 0.0,
+                    'group_size': 1,
+                }
+                _accumulate([isolated_hypothesis], 0.0)
+
+            total_multi += len(multi_tasks)
+            total_single += len(single_groups)
+            del multi_tasks, single_groups
+
+            print(f"  {chunk_label}: {total_multi} multi + {total_single} single groups processed so far")
+
+    finally:
+        mem_guard.stop()
+        if executor is not None:
+            executor.shutdown(wait=True)
+        # Ensure binary accumulators are closed even on error
+        for f in (posteriors_file, encoded_ids_file, offsets_file):
+            if not f.closed:
+                f.close()
+        # Flush and close parquet writer even on error
+        try:
+            _flush_buffer()
+        except Exception:
+            pass
+        if parquet_writer is not None:
+            try:
+                parquet_writer.close()
+            except Exception:
+                pass
+
+    print(f"Total: {total_multi} multi-source groups + {total_single} isolated sources")
     print(f"Streamed {n_hypotheses} hypotheses to {hypotheses_parquet}")
 
-    # Convert lightweight data to numpy for memory-efficient greedy selection
-    posteriors_arr = np.array(posteriors_list, dtype=np.float64)
-    encoded_arr = np.array(encoded_ids_flat, dtype=np.int64)
-    offsets_arr = np.array(offsets, dtype=np.int64)
-    del posteriors_list, encoded_ids_flat, offsets
+    # Read back binary accumulators as numpy arrays
+    posteriors_arr = np.fromfile(os.path.join(accum_dir, 'posteriors.bin'), dtype=np.float64)
+    encoded_arr = np.fromfile(os.path.join(accum_dir, 'encoded_ids.bin'), dtype=np.int64)
+    offsets_arr = np.fromfile(os.path.join(accum_dir, 'offsets.bin'), dtype=np.int64)
+    shutil.rmtree(accum_dir, ignore_errors=True)
 
     mem_mb = (posteriors_arr.nbytes + encoded_arr.nbytes + offsets_arr.nbytes) / 1e6
     print(f"Lightweight selection data: {mem_mb:.0f} MB in RAM")
@@ -2660,7 +2775,7 @@ def run_budavari_comprehensive_matching(spatial_groups: List[List[Dict]],
     selected_matches = []
     pf = pq.ParquetFile(str(hypotheses_parquet))
     row_offset = 0
-    for batch in pf.iter_batches(batch_size=CHUNK_SIZE):
+    for batch in pf.iter_batches(batch_size=PARQUET_FLUSH_SIZE):
         batch_len = batch.num_rows
         batch_end = row_offset + batch_len
         # Find selected indices in this batch
@@ -3675,18 +3790,65 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     photometric_distributions = precompute_all_photometric_distributions(catalogs, config, spatial_groups)
     print(f"Built distributions for {len(photometric_distributions['q'])} catalog pairs ✅")
     save_diagnostics_and_plots(config, photometric_distributions, spatial_groups, catalogs)
- 
-    # Step 6: Bayesian matching
+
+    # Cache catalogs to temp parquet files — free ~20 GB before worker fork
+    catalog_tmp_dir = tempfile.mkdtemp(prefix='lyra_catalogs_')
+    catalog_tmp_paths = []
+    for cat_idx, cat_df in enumerate(catalogs):
+        tmp_path = os.path.join(catalog_tmp_dir, f'catalog_{cat_idx}.parquet')
+        cat_df.to_parquet(tmp_path, index=False)
+        catalog_tmp_paths.append(tmp_path)
+    catalog_count = len(catalogs)
+    del catalogs
+    print(f"  Cached {catalog_count} catalogs to {catalog_tmp_dir} and freed RAM")
+
+    # Serialize spatial groups to chunk files — free ~40-60 GB before worker fork
+    group_chunk_dir = tempfile.mkdtemp(prefix='lyra_groups_')
+    GROUP_CHUNK_SIZE = config.get('matching_chunk_size', 50000)
+    group_chunk_paths = []
+    n_total_groups = len(spatial_groups)
+    for start in range(0, n_total_groups, GROUP_CHUNK_SIZE):
+        end = min(start + GROUP_CHUNK_SIZE, n_total_groups)
+        chunk = [(start + i, spatial_groups[start + i]) for i in range(end - start)]
+        chunk_path = os.path.join(group_chunk_dir, f'chunk_{len(group_chunk_paths)}.pkl')
+        with open(chunk_path, 'wb') as f:
+            pickle.dump(chunk, f, protocol=4)
+        group_chunk_paths.append(chunk_path)
+    del spatial_groups
+    if group_chunk_paths:
+        del chunk
+    print(f"  Serialized {n_total_groups} groups into {len(group_chunk_paths)} chunks → {group_chunk_dir}")
+
+    # Serialize shared read-only dicts to disk — free RAM before worker fork
+    shared_data_dir = tempfile.mkdtemp(prefix='lyra_shared_')
+    shared_data_path = os.path.join(shared_data_dir, 'shared_data.pkl')
+    with open(shared_data_path, 'wb') as f:
+        pickle.dump({
+            'photometric_distributions': photometric_distributions,
+            'pixel_densities': pixel_densities,
+            'pixel_coverage': pixel_coverage,
+        }, f, protocol=4)
+    del photometric_distributions, pixel_densities, pixel_coverage
+    gc.collect()
+    print(f"  Serialized shared dicts to {shared_data_path} and freed RAM")
+
+    # Step 6: Bayesian matching (chunked — loads one chunk at a time)
     print("\n6. Running Bayesian matching...")
     close_call_set, bayesian_matches, n_hypotheses = run_budavari_comprehensive_matching(
-        spatial_groups, config, photometric_distributions, pixel_densities, pixel_coverage)
-    del spatial_groups  # Free after matching — no longer needed
+        group_chunk_paths, config, shared_data_path)
+    # Clean up temp files
+    shutil.rmtree(group_chunk_dir, ignore_errors=True)
+    shutil.rmtree(shared_data_dir, ignore_errors=True)
     # Resolve overlapping sources from extent-limited grouping
     selected_matches = resolve_overlapping_matches(bayesian_matches)
 
-    # Step 7: Collect unmatched sources
+    # Step 7: Collect unmatched sources — reload catalogs from temp cache
     print("\n7. Collecting unmatched sources...")
+    catalogs = [pd.read_parquet(p) for p in catalog_tmp_paths]
     unmatched_sources = collect_unmatched_sources(catalogs, selected_matches)
+    del catalogs  # Free reloaded catalogs
+    # Clean up temp catalog cache
+    shutil.rmtree(catalog_tmp_dir, ignore_errors=True)
     print(f"Found {len(unmatched_sources)} unmatched sources")
 
     # Step 8: Generate outputs

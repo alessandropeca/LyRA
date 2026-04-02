@@ -76,8 +76,10 @@ python lyra_main.py config.yaml
 | `id_columns` | Column name per catalog for real IDs (one per catalog, `null` = row index) | `[null, ...]` |
 | `exact_coordinate_match_override` | Force-match sources with near-identical coordinates when density prior dominates | `true` |
 | `exact_coordinate_match_override_radius` | Separation threshold in arcsec for the override (0.1 mas) | `0.0001` |
+| `matching_chunk_size` | Spatial groups per chunk during matching (lower = less RAM) | `50000` |
+| `memory_guard_gb` | Minimum available RAM (GB) before graceful shutdown (Linux only) | `20.0` |
 
-> **Server note:** `n_cpus` can be set to the full core count of the machine. Shared data structures (photometric distributions, pixel densities, spatial index) are loaded once per worker process at startup — not once per task — so memory usage scales with workers, not with task count.
+> **Server note:** `n_cpus` can be set to the full core count of the machine. Before workers are forked, shared read-only data (photometric distributions, pixel densities, pixel coverage) is serialized to a temp pickle file and freed from the parent — each worker loads its own copy from disk. This avoids Python refcount-triggered COW page duplication that would otherwise inflate RAM by ~100 GB at 100+ catalogs. Accumulators during the matching phase write to binary temp files instead of growing Python lists in the parent. Catalogs and spatial groups are also cached to disk before the matching phase and loaded in chunks, keeping peak RAM bounded. On Linux, a memory guard thread monitors `/proc/meminfo` and triggers graceful shutdown if available RAM drops below the `memory_guard_gb` threshold. Worker processes are protected against orphaning via `PR_SET_PDEATHSIG`.
 
 See `config.yaml` for a complete example with all parameters.
 
