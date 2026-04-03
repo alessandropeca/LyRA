@@ -69,13 +69,22 @@ python lyra_main.py config.yaml
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `posterior_probability_threshold` | Minimum posterior for accepted matches | 0.1 |
-| `healpix_nside` | HEALPix resolution (higher = finer) | 512 |
-| `n_cpus` | Number of parallel workers | 4 |
+| `posterior_probability_threshold` | Minimum posterior for accepted matches | `1e-50` |
+| `min_bayes_factor_threshold` | Early-exit threshold for Bayes factor computation | `1e-30` |
+| `healpix_nside` | HEALPix resolution (higher = finer) | `512` |
+| `n_cpus` | Number of parallel workers | `4` |
+| `search_radius_multiplier` | k-sigma multiplier for per-catalog-pair search radii | `3.0` |
+| `spatial_group_extent_multiplier` | Max allowed group extent as multiple of search radius | `2.5` |
+| `hypothesis_exhaustive_threshold` | Group size below which exhaustive enumeration is used | `20` |
+| `hypothesis_quality_percentile` | Keep top X% hypotheses by quality score | `50` |
+| `knn_k` | K-nearest neighbours for symmetric KNN hypothesis strategy | `10` |
+| `max_hypotheses_per_group` | Hard cap on hypotheses generated per spatial group | `100000` |
+| `smart_catalog_selection_threshold` | Activate hierarchical matching for groups with more than N catalogs | `6` |
 | `use_catalog_ids` | Use real catalog IDs in `source_id_all` output column | `false` |
 | `id_columns` | Column name per catalog for real IDs (one per catalog, `null` = row index) | `[null, ...]` |
 | `exact_coordinate_match_override` | Force-match sources with near-identical coordinates when density prior dominates | `true` |
-| `exact_coordinate_match_override_radius` | Separation threshold in arcsec for the override (0.1 mas) | `0.0001` |
+| `exact_coordinate_match_override_radius` | Separation threshold in arcsec for the coordinate override | `0.0001` |
+| `export_hypotheses_csv` | Export `all_hypotheses.csv` in addition to parquet (can be 100 GB+ for large runs) | follows `export_csv` |
 | `matching_chunk_size` | Spatial groups per chunk during matching (lower = less RAM) | `50000` |
 | `memory_guard_gb` | Minimum available RAM (GB) before graceful shutdown (Linux only) | `20.0` |
 
