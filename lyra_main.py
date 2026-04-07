@@ -2360,10 +2360,10 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
         # sources). Override B_total and match_probability so the match is not
         # rejected by the post-hoc filter. Only fires when B_total > 0 to avoid
         # overriding sentinel values from early-exit failure paths.
-        override_radius = config.get('exact_coordinate_match_override_radius', 1e-4)
-        if config.get('exact_coordinate_match_override', True) and max_sep < override_radius and 0 < bf_components['B_total'] < 1.0:
-            bf_components['B_total'] = 1e10
-            bf_components['match_probability'] = 1e10 / (1e10 + 1.0)
+        override_radius = config.get('exact_coordinate_match_override_radius', 1e-3)
+        if config.get('exact_coordinate_match_override', True) and max_sep < override_radius and bf_components['B_total'] > 0:
+            bf_components['B_total'] = max(bf_components['B_total'], 1e10)
+            bf_components['match_probability'] = bf_components['B_total'] / (bf_components['B_total'] + 1.0)
 
         result = {**hypothesis, **bf_components, 'max_separation': max_sep}
         hypothesis_results.append(result)

@@ -60,7 +60,7 @@ posterior_probability_threshold: !!float 1e-50
 # the density prior for shared-astrometry duplicates where the statistical
 # independence assumption breaks down. Only fires when B_total is already > 0.
 exact_coordinate_match_override: true
-exact_coordinate_match_override_radius: 0.0001   # arcsec (0.1 mas); sources closer than this with B_total < 1 are force-matched
+exact_coordinate_match_override_radius: 0.001    # arcsec (1 mas); sources closer than this are guaranteed B_total >= 1e10
 
 # Legacy Bayes factor threshold (used for early exit optimization)
 min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crowded field priors
