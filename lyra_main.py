@@ -38,6 +38,7 @@ import select
 import gc
 import struct
 import shutil
+import mmap
 from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -125,40 +126,6 @@ def union_find_components(pairs, n_points):
 
     return components
 
-def precompute_separation_matrix(sources: List[Dict]) -> np.ndarray:
-    """Pre-compute full pairwise separation matrix - fully vectorized numpy Vincenty"""
-    n = len(sources)
-
-    ras = np.array([s['ra'] for s in sources], dtype=np.float64)
-    decs = np.array([s['dec'] for s in sources], dtype=np.float64)
-
-    ra_rad = np.radians(ras)
-    dec_rad = np.radians(decs)
-
-    cos_dec = np.cos(dec_rad)
-    sin_dec = np.sin(dec_rad)
-
-    # Broadcasting: shape (n, 1) vs (1, n) -> (n, n)
-    dra = ra_rad[:, np.newaxis] - ra_rad[np.newaxis, :]
-
-    cos_dec_i = cos_dec[:, np.newaxis]
-    cos_dec_j = cos_dec[np.newaxis, :]
-    sin_dec_i = sin_dec[:, np.newaxis]
-    sin_dec_j = sin_dec[np.newaxis, :]
-
-    sin_dra = np.sin(dra)
-    cos_dra = np.cos(dra)
-
-    num1 = cos_dec_j * sin_dra
-    num2 = cos_dec_i * sin_dec_j - sin_dec_i * cos_dec_j * cos_dra
-    denominator = sin_dec_i * sin_dec_j + cos_dec_i * cos_dec_j * cos_dra
-
-    sep_rad = np.arctan2(np.sqrt(num1**2 + num2**2), denominator)
-    sep_matrix = np.degrees(sep_rad) * 3600.0
-
-    return sep_matrix.astype(np.float32)
-
-
 def build_cartesian_coords(sources: List[Dict]) -> np.ndarray:
     """Convert RA/Dec to 3D Cartesian unit vectors for spatial indexing - VECTORIZED"""
     n = len(sources)
@@ -215,7 +182,6 @@ def load_and_validate_config(config_path: str) -> Dict:
         config.setdefault('save_plots', False)
         config.setdefault('spatial_group_extent_multiplier', 2.5)
         config.setdefault('random_pair_separation_multiplier', 2.5)
-        config.setdefault('separation_matrix_threshold', 500)
 
         # Output column defaults (for 100+ catalog scalability)
         config.setdefault('output_columns', config.get('magnitude_columns', []))
@@ -272,11 +238,10 @@ def load_and_validate_config(config_path: str) -> Dict:
         # SMART CATALOG SELECTION PARAMETERS (Section 25)
         # ═══════════════════════════════════════════════════════════════
         config.setdefault('smart_catalog_selection_threshold', 6)
-        config.setdefault('max_n_way_match', 10)
-        config.setdefault('knn_k_hypothesis_min', 4)
-        config.setdefault('knn_k_hypothesis_max', 6)
-        config.setdefault('adaptive_k_sigma_threshold', 2.0)
-        config.setdefault('min_B_pos_improvement', 1.1)
+        config.setdefault('max_n_way_match', 100)
+        config.setdefault('candidates_per_catalog', 3)
+        config.setdefault('hypothesis_swap_max_iterations', 5)
+        config.setdefault('emit_intermediate_hypotheses', True)
 
         # Validate smart_catalog_selection_threshold
         smart_thresh = int(config.get('smart_catalog_selection_threshold', 6))
@@ -285,32 +250,30 @@ def load_and_validate_config(config_path: str) -> Dict:
             raise ValueError(f"smart_catalog_selection_threshold must be 2-50, got {smart_thresh}")
 
         # Validate max_n_way_match
-        max_n = int(config.get('max_n_way_match', 10))
+        # Upper bound 200 matches _FACTORIAL_CACHE size; supports 100+ real counterparts
+        # found in dense AGNDB-style fields without silently truncating the hypothesis.
+        max_n = int(config.get('max_n_way_match', 100))
         config['max_n_way_match'] = max_n
-        if max_n < 2 or max_n > 20:
-            raise ValueError(f"max_n_way_match must be 2-20, got {max_n}")
+        if max_n < 2 or max_n > 200:
+            raise ValueError(f"max_n_way_match must be 2-200, got {max_n}")
 
-        # Validate adaptive k (BUG #11 FIX: bounds validation)
-        k_min = int(config.get('knn_k_hypothesis_min', 4))
-        k_max = int(config.get('knn_k_hypothesis_max', 6))
-        if k_min < 1 or k_min > 100:
-            raise ValueError(f"knn_k_hypothesis_min must be 1-100, got {k_min}")
-        if k_max < 1 or k_max > 100:
-            raise ValueError(f"knn_k_hypothesis_max must be 1-100, got {k_max}")
-        config['knn_k_hypothesis_min'] = k_min
-        config['knn_k_hypothesis_max'] = k_max
-        if k_min > k_max:
-            config['knn_k_hypothesis_min'], config['knn_k_hypothesis_max'] = k_max, k_min
+        # Validate candidates_per_catalog (top-k harvested per other catalog per anchor)
+        cand_per_cat = int(config.get('candidates_per_catalog', 3))
+        config['candidates_per_catalog'] = cand_per_cat
+        if cand_per_cat < 1 or cand_per_cat > 20:
+            raise ValueError(f"candidates_per_catalog must be 1-20, got {cand_per_cat}")
 
-        # Validate adaptive_k_sigma_threshold
-        sigma_thresh = float(config.get('adaptive_k_sigma_threshold', 2.0))
-        config['adaptive_k_sigma_threshold'] = sigma_thresh
+        # Validate hypothesis_swap_max_iterations (swap refinement cap)
+        swap_iters = int(config.get('hypothesis_swap_max_iterations', 5))
+        config['hypothesis_swap_max_iterations'] = swap_iters
+        if swap_iters < 0 or swap_iters > 50:
+            raise ValueError(f"hypothesis_swap_max_iterations must be 0-50, got {swap_iters}")
 
-        # Validate min_B_pos_improvement (hierarchical matching)
-        min_improve = float(config.get('min_B_pos_improvement', 1.1))
-        config['min_B_pos_improvement'] = min_improve
-        if min_improve < 1.0 or min_improve > 10.0:
-            raise ValueError(f"min_B_pos_improvement must be 1.0-10.0, got {min_improve}")
+        # Validate emit_intermediate_hypotheses (smart-selection forward-greedy prefix emission)
+        emit_intermediate = config.get('emit_intermediate_hypotheses', True)
+        if not isinstance(emit_intermediate, bool):
+            raise ValueError(f"emit_intermediate_hypotheses must be a boolean, got {type(emit_intermediate).__name__}")
+        config['emit_intermediate_hypotheses'] = emit_intermediate
 
         return config
     except Exception as e:
@@ -361,9 +324,9 @@ def display_detailed_config(config: Dict) -> bool:
     # Smart Catalog Selection settings
     print(f"\nSMART CATALOG SELECTION:")
     print(f"  • Activation threshold: >{config.get('smart_catalog_selection_threshold', 6)} catalogs")
-    print(f"  • Max n-way match: {config.get('max_n_way_match', 10)}")
-    print(f"  • Adaptive K: {config.get('knn_k_hypothesis_min', 4)} (σ≤{config.get('adaptive_k_sigma_threshold', 2.0)}\") to {config.get('knn_k_hypothesis_max', 6)} (σ>{config.get('adaptive_k_sigma_threshold', 2.0)}\")")
-    print(f"  • Min B_pos improvement: {config.get('min_B_pos_improvement', 1.1)} ({int((config.get('min_B_pos_improvement', 1.1)-1)*100)}%)")
+    print(f"  • Max n-way match: {config.get('max_n_way_match', 100)}")
+    print(f"  • Candidates per catalog: {config.get('candidates_per_catalog', 3)}")
+    print(f"  • Swap refinement iterations: up to {config.get('hypothesis_swap_max_iterations', 5)}")
 
     # Output settings
     print(f"\nOUTPUT:")
@@ -1336,8 +1299,14 @@ def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
         - Budavári & Szalay (2008, ApJ, 679, 301)
         - Pineau et al. (2017, A&A, 597, A89, Eq. 74)
     """
-    if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
-        return 1e-300
+    # pixel_densities/pixel_coverage can be either a nested dict (legacy / pre-fork)
+    # or a MmapPixelMap (inside workers). Both expose compatible access below.
+    if isinstance(pixel_densities, MmapPixelMap):
+        if not pixel_densities.contains(pixel_id) or not pixel_coverage.contains(pixel_id):
+            return 1e-300
+    else:
+        if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
+            return 1e-300
 
     n = len(sources)
     if n < 2:
@@ -1348,11 +1317,15 @@ def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
     sigma_rad_list = []
     angular_resolutions = config['angular_resolutions']
 
+    use_mmap = isinstance(pixel_densities, MmapPixelMap)
     for src in sources:
         cat_id = src['catalog_id']
 
         # Get local density (sources per steradian)
-        rho = pixel_densities[pixel_id].get(cat_id, 1.0)
+        if use_mmap:
+            rho = pixel_densities.get(pixel_id, cat_id, default=1.0)
+        else:
+            rho = pixel_densities[pixel_id].get(cat_id, 1.0)
         rho = max(rho, 1e-10)
         densities.append(rho)
 
@@ -1439,14 +1412,21 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
 
     # Step 1: Estimate true source position (weighted mean)
     # RA weighted mean uses cos²(dec) metric correction (RA degrees shrink toward poles)
+    # AND a circular arctan2 mean so groups straddling RA=0° don't collapse to ~180°.
     cos_dec = np.cos(np.radians(decs))
     cos2_dec = cos_dec ** 2
     ra_eff_weights = weights * cos2_dec
-    ra_true = np.sum(ra_eff_weights * ras) / np.sum(ra_eff_weights)
+    sum_ra_eff = np.sum(ra_eff_weights)
+    if sum_ra_eff <= 0:
+        return 0.0
+    sin_ra_sum = np.sum(ra_eff_weights * np.sin(np.radians(ras)))
+    cos_ra_sum = np.sum(ra_eff_weights * np.cos(np.radians(ras)))
+    ra_true = np.degrees(np.arctan2(sin_ra_sum, cos_ra_sum)) % 360.0
     dec_true = np.sum(weights * decs) / sum_weights
 
-    # Step 2: Calculate offsets from estimated true position
-    delta_ra = (ras - ra_true) * cos_dec  # degrees — reuse cos_dec computed above
+    # Step 2: Calculate offsets from estimated true position — wraparound-safe Δra
+    d_ra_deg = (ras - ra_true + 180.0) % 360.0 - 180.0
+    delta_ra = d_ra_deg * cos_dec  # degrees (projected onto tangent plane)
     delta_dec = decs - dec_true  # degrees
 
     # Convert to arcseconds for chi-squared (dimensionless ratio — unchanged)
@@ -1559,18 +1539,185 @@ def _set_pdeathsig():
             pass
 
 
-def _init_bayesian_worker(config, shared_data_path):
-    """Worker initializer: load shared read-only objects from disk (each worker gets its own copy)."""
+class MmapPixelMap:
+    """Read-only (P, C) pixel map backed by mmap. Drop-in for nested-dict access:
+        old:  pid in pmap                   → bool
+        old:  pmap[pid].get(cid, default)   → float
+        new:  pmap.contains(pid)            → bool
+        new:  pmap.get(pid, cid, default)   → float
+
+    All workers mmap the same file, so the kernel page cache stores ONE physical
+    copy of the dense array regardless of worker count.
+    """
+    __slots__ = ('_arr', '_pid_to_row', '_C', '_mmap_handle', '_file_handle')
+
+    def __init__(self, bin_path: str, meta_path: str):
+        with open(meta_path) as f:
+            meta = json.load(f)
+        # JSON ints→str conversion — rebuild dict with int keys/values
+        self._pid_to_row = {int(k): int(v) for k, v in meta['pixel_id_to_row'].items()}
+        self._C = int(meta['shape'][1])
+        self._file_handle = open(bin_path, 'rb')
+        self._mmap_handle = mmap.mmap(
+            self._file_handle.fileno(), 0, prot=mmap.PROT_READ,
+        )
+        self._arr = np.frombuffer(self._mmap_handle, dtype=meta['dtype']).reshape(meta['shape'])
+
+    def contains(self, pixel_id: int) -> bool:
+        return pixel_id in self._pid_to_row
+
+    def get(self, pixel_id: int, cat_id: int, default: float = 0.0) -> float:
+        row = self._pid_to_row.get(pixel_id)
+        if row is None or not (0 <= cat_id < self._C):
+            return default
+        return float(self._arr[row, cat_id])
+
+    def __bool__(self):
+        return True  # we only build one when data exists
+
+
+class MmapPhotometricDistributions:
+    """Read-only photometric distribution store backed by mmap. Preserves the
+    dict-of-dict-of-dict access pattern of the original:
+        'q' in obj                          → bool
+        obj['q']                            → {pair_key: {'hist':…, 'col1_bins':…, 'col2_bins':…}}
+        pair_key in obj['q']                → bool
+        obj['q'][pair_key]['hist']          → 2D np.ndarray view (mmap-backed)
+    """
+    __slots__ = ('_mmap_handle', '_file_handle', '_views', '_dtype')
+
+    def __init__(self, bin_path: str, meta_path: str):
+        self._file_handle = open(bin_path, 'rb')
+        self._mmap_handle = mmap.mmap(
+            self._file_handle.fileno(), 0, prot=mmap.PROT_READ,
+        )
+        with open(meta_path) as f:
+            meta = json.load(f)
+        self._dtype = np.dtype(meta['dtype'])
+        self._views = {'q': {}, 'n': {}}
+        full_buf = np.frombuffer(self._mmap_handle, dtype=np.uint8)
+        for p in meta['pairs']:
+            kind = p['kind']
+            key = (int(p['cat1']), int(p['cat2']))
+            self._views[kind][key] = {
+                'hist':      self._view(full_buf, p, 'hist'),
+                'col1_bins': self._view(full_buf, p, 'col1_bins'),
+                'col2_bins': self._view(full_buf, p, 'col2_bins'),
+            }
+
+    def _view(self, buf, p, field):
+        off = int(p[f'{field}_offset'])
+        shape = tuple(p[f'{field}_shape'])
+        count = int(np.prod(shape))
+        nbytes = count * self._dtype.itemsize
+        return np.frombuffer(buf[off:off + nbytes], dtype=self._dtype).reshape(shape)
+
+    def __contains__(self, kind):
+        return kind in self._views
+
+    def __getitem__(self, kind):
+        return self._views[kind]
+
+    def __bool__(self):
+        return True
+
+
+def _write_pixel_map_mmap(name: str, pixel_map: Dict[int, Dict[int, float]],
+                          n_catalogs: int, out_dir: str) -> None:
+    """Flatten {pixel_id: {cat_id: value}} into a dense (P, C) float64 array.
+
+    Writes two files in out_dir:
+        <name>.bin         raw float64 bytes
+        <name>.meta.json   {dtype, shape, pixel_id_to_row}
+    """
+    pixel_ids = sorted(pixel_map.keys())
+    P, C = len(pixel_ids), n_catalogs
+    arr = np.zeros((P, C), dtype=np.float64)
+    for row, pid in enumerate(pixel_ids):
+        inner = pixel_map[pid]
+        for cid, val in inner.items():
+            if 0 <= cid < C:
+                arr[row, cid] = val
+    bin_path = os.path.join(out_dir, f'{name}.bin')
+    meta_path = os.path.join(out_dir, f'{name}.meta.json')
+    arr.tofile(bin_path)
+    meta = {
+        'dtype': 'float64',
+        'shape': [P, C],
+        'pixel_id_to_row': {str(int(p)): int(i) for i, p in enumerate(pixel_ids)},
+    }
+    with open(meta_path, 'w') as f:
+        json.dump(meta, f)
+
+
+def _write_photometric_mmap(photometric_distributions: Dict, out_dir: str) -> None:
+    """Flatten photometric_distributions (dict-of-dict-of-arrays) into one binary blob
+    plus a JSON offset map. Each pair×kind contributes three contiguous float64 arrays
+    (hist, col1_bins, col2_bins); n_samples metadata is discarded (not used in matching).
+
+    Writes two files in out_dir:
+        photometric_dist.bin         concatenated float64 bytes
+        photometric_dist.meta.json   {dtype, pairs: [{kind, cat1, cat2, *_offset, *_shape}]}
+    """
+    bin_path = os.path.join(out_dir, 'photometric_dist.bin')
+    meta_path = os.path.join(out_dir, 'photometric_dist.meta.json')
+    pairs_meta = []
+    offset = 0
+    dtype = np.float64
+    itemsize = np.dtype(dtype).itemsize
+
+    with open(bin_path, 'wb') as fout:
+        for kind in ('q', 'n'):
+            kind_dict = photometric_distributions.get(kind, {})
+            for pair_key, dist in kind_dict.items():
+                if dist is None:
+                    continue
+                hist = np.ascontiguousarray(dist['hist'], dtype=dtype)
+                c1 = np.ascontiguousarray(dist['col1_bins'], dtype=dtype)
+                c2 = np.ascontiguousarray(dist['col2_bins'], dtype=dtype)
+                entry = {
+                    'kind': kind,
+                    'cat1': int(pair_key[0]),
+                    'cat2': int(pair_key[1]),
+                    'hist_offset': offset,
+                    'hist_shape': list(hist.shape),
+                }
+                fout.write(hist.tobytes())
+                offset += hist.nbytes
+                entry['col1_bins_offset'] = offset
+                entry['col1_bins_shape'] = list(c1.shape)
+                fout.write(c1.tobytes())
+                offset += c1.nbytes
+                entry['col2_bins_offset'] = offset
+                entry['col2_bins_shape'] = list(c2.shape)
+                fout.write(c2.tobytes())
+                offset += c2.nbytes
+                pairs_meta.append(entry)
+
+    meta = {'dtype': 'float64', 'pairs': pairs_meta}
+    with open(meta_path, 'w') as f:
+        json.dump(meta, f)
+
+
+def _init_bayesian_worker(config, shared_data_dir):
+    """Worker initializer: mmap shared read-only data from disk (zero-copy — one
+    kernel-page-cache copy across ALL workers, not one private copy per worker)."""
     global _bayesian_worker_config, _bayesian_worker_photometric_distributions
     global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage
     global _worker_omega, _worker_log_omega_4pi
     _bayesian_worker_config = config
-    with open(shared_data_path, 'rb') as f:
-        shared = pickle.load(f)
-    _bayesian_worker_photometric_distributions = shared['photometric_distributions']
-    _bayesian_worker_pixel_densities = shared['pixel_densities']
-    _bayesian_worker_pixel_coverage = shared['pixel_coverage']
-    del shared
+    _bayesian_worker_pixel_densities = MmapPixelMap(
+        os.path.join(shared_data_dir, 'pixel_densities.bin'),
+        os.path.join(shared_data_dir, 'pixel_densities.meta.json'),
+    )
+    _bayesian_worker_pixel_coverage = MmapPixelMap(
+        os.path.join(shared_data_dir, 'pixel_coverage.bin'),
+        os.path.join(shared_data_dir, 'pixel_coverage.meta.json'),
+    )
+    _bayesian_worker_photometric_distributions = MmapPhotometricDistributions(
+        os.path.join(shared_data_dir, 'photometric_dist.bin'),
+        os.path.join(shared_data_dir, 'photometric_dist.meta.json'),
+    )
     nside = config['healpix_nside']
     _worker_omega = 4 * np.pi / (12 * nside ** 2)
     _worker_log_omega_4pi = np.log(_worker_omega / (4 * np.pi))
@@ -1597,7 +1744,7 @@ def process_single_spatial_group(args):
 
         pixel_id = sources[0].get('pixel', None) if sources else None
 
-        group_results, null_posterior = calculate_budavari_posteriors_streaming(
+        group_results, null_posterior, n_floored = calculate_budavari_posteriors_streaming(
             sources, config, pixel_id,
             photometric_distributions, pixel_densities, pixel_coverage
         )
@@ -1607,7 +1754,7 @@ def process_single_spatial_group(args):
             result['group_id'] = group_id
             result['group_size'] = len(sources)
 
-        return (group_results, null_posterior)
+        return (group_results, null_posterior, n_floored)
 
     except Exception as e:
       print(f"\nERROR in group {group_id} ({len(sources) if 'sources' in locals() else '?'} sources):\n{traceback.format_exc()}")
@@ -1671,6 +1818,7 @@ def generate_hypotheses_exhaustive(catalog_sources: Dict, catalog_ids: List[int]
                     'sources': list(combo),
                     'catalog_ids': list(catalog_subset),
                     'n_catalogs': len(catalog_subset),
+                    'log_B_pos': -np.inf,
                 }
                 all_hypotheses.append(hypothesis)
                 if len(all_hypotheses) >= max_hypotheses:
@@ -1683,175 +1831,137 @@ def generate_hypotheses_exhaustive(catalog_sources: Dict, catalog_ids: List[int]
 # SMART CATALOG SELECTION HELPER FUNCTIONS (Section 25)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def get_adaptive_k(sigma_anchor: float, config: Dict) -> int:
+# Catalogs for which we've already emitted the pos_error-fallback warning.
+_POS_ERROR_FALLBACK_WARNED: set = set()
+
+
+def _calculate_log_B_pos_arrays(ras: np.ndarray,
+                                decs: np.ndarray,
+                                sigmas_arcsec: np.ndarray) -> float:
     """
-    Get k value based on anchor's position error.
+    Core log-space B_pos computation on pre-extracted numpy arrays.
 
-    Precise sources (sigma <= threshold) use smaller k.
-    Imprecise sources (sigma > threshold) use larger k.
+    Same formula as `calculate_log_B_pos` but bypasses the per-call dict →
+    array conversion — used by the smart-selection hot path where arrays can
+    be indexed/sliced cheaply across many candidate evaluations.
+
+    Assumes the caller has already validated sigmas (no NaN, no ≤0). Clips
+    sigmas to [1e-10, 1e10] arcsec defensively.
     """
-    k_min = config.get('knn_k_hypothesis_min', 4)
-    k_max = config.get('knn_k_hypothesis_max', 6)
-    threshold = config.get('adaptive_k_sigma_threshold', 2.0)
-
-    if not np.isfinite(sigma_anchor) or sigma_anchor <= 0:
-        return k_min
-
-    return k_max if sigma_anchor > threshold else k_min
-
-
-def get_search_radius_for_anchor(anchor_source: Dict, config: Dict) -> float:
-    """
-    Calculate search radius for a single anchor.
-
-    Formula: radius = multiplier * sqrt(sigma_anchor^2 + sigma_max^2)
-    """
-    sigma_anchor = anchor_source.get('pos_error', 1.0)
-    if not np.isfinite(sigma_anchor) or sigma_anchor <= 0:
-        sigma_anchor = 1.0
-
-    angular_resolutions = config.get('angular_resolutions', [1.0])
-    sigma_max = max(angular_resolutions) if angular_resolutions else 1.0
-
-    multiplier = config.get('search_radius_multiplier', 3.0)
-    return multiplier * np.sqrt(sigma_anchor**2 + sigma_max**2)
-
-
-def estimate_B_pos_for_ranking(anchor_source: Dict, candidate_source: Dict,
-                                separation_arcsec: float) -> float:
-    """
-    Fast B_pos approximation for ranking catalogs.
-    Only needs relative ordering, not absolute values.
-
-    BUG #1 FIX: Division by zero protection included.
-    """
-    sigma_a = anchor_source.get('pos_error', 1.0)
-    sigma_c = candidate_source.get('pos_error', 1.0)
-
-    if not np.isfinite(sigma_a) or sigma_a <= 0:
-        sigma_a = 1.0
-    if not np.isfinite(sigma_c) or sigma_c <= 0:
-        sigma_c = 1.0
-
-    sigma_sq = sigma_a**2 + sigma_c**2
-
-    # BUG #1 FIX: Division by zero protection
-    if sigma_sq <= 0:
+    n = len(ras)
+    if n < 2:
         return 0.0
 
-    chi_sq = separation_arcsec**2 / sigma_sq
+    sigmas_arcsec = np.clip(sigmas_arcsec, 1e-10, 1e10)
+    sigmas_rad = np.radians(sigmas_arcsec / 3600.0)
+    weights = 1.0 / (sigmas_rad ** 2)
+    sum_weights = float(np.sum(weights))
 
-    # Avoid exp underflow: exp(-350) ~ 1e-152
-    if chi_sq > 700:
-        return 0.0
-    return np.exp(-chi_sq / 2)
+    if sum_weights <= 0:
+        return -np.inf
 
+    cos_dec = np.cos(np.radians(decs))
+    ra_eff_weights = weights * (cos_dec ** 2)
+    sum_ra_eff = float(np.sum(ra_eff_weights))
 
-def estimate_B_pos_for_hypothesis(sources: List[Dict]) -> float:
-    """
-    Estimate B_pos for a multi-source hypothesis using weighted mean position.
+    if sum_ra_eff <= 0:
+        return -np.inf
 
-    Uses Pineau-style chi-squared calculation:
-    1. Calculate weighted mean position
-    2. Calculate chi-squared from weighted mean
-    3. Return exp(-chi^2/2) * 2^(n-1)
-
-    BUG #7 FIX: Division by zero protection on sum_weights.
-    SCIENTIFIC: Includes 2^(n-1) Budavari normalization factor.
-    """
-    if len(sources) < 2:
-        return 1.0  # Single source has no positional constraint
-
-    # Calculate weights (inverse variance)
-    weights = []
-    for s in sources:
-        sigma = s.get('pos_error', 1.0)
-        if not np.isfinite(sigma) or sigma <= 0:
-            sigma = 1.0
-        weights.append(1.0 / (sigma ** 2))
-
-    # BUG #7 FIX: Protect against division by zero
-    sum_weights = max(sum(weights), 1e-10)
-    if sum_weights <= 1e-10:
-        return 0.0
-
-    # Calculate weighted mean position
-    # RA weighted mean uses cos²(dec) metric correction + circular mean for 0°/360° wraparound
-    cos2_decs = [np.cos(np.radians(s['dec']))**2 for s in sources]
-    ra_eff_weights = [w * c for w, c in zip(weights, cos2_decs)]
-    sum_ra_eff = max(sum(ra_eff_weights), 1e-10)
-    sin_ra_sum = sum(wc * np.sin(np.radians(s['ra'])) for wc, s in zip(ra_eff_weights, sources))
-    cos_ra_sum = sum(wc * np.cos(np.radians(s['ra'])) for wc, s in zip(ra_eff_weights, sources))
+    sin_ra_sum = float(np.sum(ra_eff_weights * np.sin(np.radians(ras))))
+    cos_ra_sum = float(np.sum(ra_eff_weights * np.cos(np.radians(ras))))
     ra_mean = np.degrees(np.arctan2(sin_ra_sum, cos_ra_sum)) % 360.0
-    dec_mean = sum(w * s['dec'] for w, s in zip(weights, sources)) / sum_weights
+    dec_mean = float(np.sum(weights * decs) / sum_weights)
 
-    # Calculate chi-squared: sum of weighted squared distances from mean
-    chi_sq = 0.0
-    for w, s in zip(weights, sources):
-        # Angular separation from weighted mean — per-source cos(dec), RA wraparound-safe
-        d_ra_deg = (s['ra'] - ra_mean + 180) % 360 - 180  # wrap to [-180, 180]
-        d_ra = d_ra_deg * np.cos(np.radians(s['dec'])) * 3600  # arcsec
-        d_dec = (s['dec'] - dec_mean) * 3600  # arcsec
-        sep_sq = d_ra**2 + d_dec**2
-        sigma = s.get('pos_error', 1.0)
-        if sigma <= 0:
-            sigma = 1.0
-        chi_sq += sep_sq / (sigma ** 2)
+    # RA wraparound-safe difference + per-source cos(dec) metric
+    d_ra_deg = (ras - ra_mean + 180.0) % 360.0 - 180.0
+    d_ra = d_ra_deg * cos_dec * 3600.0  # arcsec
+    d_dec = (decs - dec_mean) * 3600.0  # arcsec
+    chi_squared = float(np.sum((d_ra ** 2 + d_dec ** 2) / (sigmas_arcsec ** 2)))
 
-    # Avoid underflow
-    if chi_sq > 700:
+    # Log determinants in radians — prefactor √[det(Σ)/∏det(V_i)]
+    log_det_Sigma = -2.0 * np.log(sum_weights)
+    log_det_product = 4.0 * float(np.sum(np.log(sigmas_rad)))
+
+    return (
+        0.5 * (log_det_Sigma - log_det_product)  # w_0/w_n prefactor (tight-σ reward)
+        - 0.5 * chi_squared                       # likelihood
+        + (n - 1) * np.log(2.0)                   # Budavári multiplicity
+    )
+
+
+def calculate_log_B_pos(sources: List[Dict]) -> float:
+    """
+    Log-space B_pos using the full Pineau + Budavári formula with the
+    w_0/w_n prefactor (2026-04-20 rewrite).
+
+    Returns log(B_pos) where B_pos is in sr^-(n-1) units:
+        B_pos = √[det(Σ) / ∏det(V_i)] × exp(-χ²/2) × 2^(n-1)
+
+    For 2D isotropic covariance:
+        det(Σ) = (Σw_i)^(-2),  ∏det(V_i) = ∏σ_i^4  (all in radians)
+
+    Log-space arithmetic keeps the value finite even for 100+ tight-σ sources
+    where the linear B_pos would overflow float64.
+
+    Returns:
+        0.0 (log 1) when n < 2 — a single source has no positional constraint.
+        -inf when weights degenerate to zero (all σ huge, or all sources at a pole).
+
+    Missing / non-finite / non-positive `pos_error` falls back to 1.0 arcsec
+    and logs a one-time warning per catalog.
+
+    References:
+        - Pineau et al. 2017, A&A, 597, A89 (χ² from weighted mean)
+        - Budavári & Szalay 2008, ApJ, 679, 301 (2^(n-1) multiplicity + prefactor)
+    """
+    n = len(sources)
+    if n < 2:
         return 0.0
 
-    # SCIENTIFIC: 2^(n-1) Budavari normalization - rewards n-way matches
-    n_sources = len(sources)
-    return np.exp(-chi_sq / 2) * (2 ** (n_sources - 1))
+    ras = np.array([s['ra'] for s in sources], dtype=np.float64)
+    decs = np.array([s['dec'] for s in sources], dtype=np.float64)
+    sigmas_raw = np.array([s.get('pos_error', np.nan) for s in sources], dtype=np.float64)
+
+    bad = ~np.isfinite(sigmas_raw) | (sigmas_raw <= 0)
+    if np.any(bad):
+        for src_idx in np.where(bad)[0]:
+            cat_id = sources[int(src_idx)].get('catalog_id')
+            if cat_id is not None and cat_id not in _POS_ERROR_FALLBACK_WARNED:
+                _POS_ERROR_FALLBACK_WARNED.add(cat_id)
+                print(f"  [warning] catalog_id={cat_id}: missing/invalid pos_error — falling back to 1.0 arcsec")
+        sigmas_arcsec = np.where(bad, 1.0, sigmas_raw)
+    else:
+        sigmas_arcsec = sigmas_raw
+
+    return _calculate_log_B_pos_arrays(ras, decs, sigmas_arcsec)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # ORIGINAL K-NN FUNCTION (renamed for wrapper pattern)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _estimate_B_pos_fast_cached(hypothesis_sources: List[Dict],
-                                 separation_matrix: np.ndarray = None,
-                                 index_map: Dict = None) -> float:
+def _estimate_B_pos_fast_cached(hypothesis_sources: List[Dict]) -> float:
     """
-    Fast B_pos approximation with pre-built index_map.
+    Linear-space B_pos for hypothesis ranking in the K-NN path. Thin wrapper
+    around `calculate_log_B_pos` that converts back to linear space.
 
-    Same logic as estimate_B_pos_fast() but avoids rebuilding index_map
-    on every call. Falls back to vectorized numpy when no matrix available.
+    Overflow is rare in the K-NN path (≤6 catalogs, by smart_catalog_selection
+    _threshold), but n-way tight-σ cases can still exceed float64 exp range.
+    We return +inf on overflow rather than silently clipping to exp(700); the
+    ranking downstream uses max/sort/percentile comparisons that are still
+    well-defined with +inf entries.
     """
     if len(hypothesis_sources) < 2:
         return 0.0
 
-    avg_error = np.mean([s['pos_error'] for s in hypothesis_sources])
-    if avg_error <= 0:
+    log_B = calculate_log_B_pos(hypothesis_sources)
+    if not np.isfinite(log_B):
+        return 0.0 if log_B < 0 else float('inf')
+    if log_B > 700.0:
+        return float('inf')
+    if log_B < -700.0:
         return 0.0
-
-    if separation_matrix is not None and index_map is not None:
-        try:
-            indices = [index_map[(s['catalog_id'], s['source_id'])] for s in hypothesis_sources]
-        except KeyError:
-            return 0.0
-
-        max_sep = 0.0
-        for i in range(len(indices)):
-            for j in range(i + 1, len(indices)):
-                max_sep = max(max_sep, separation_matrix[indices[i], indices[j]])
-    else:
-        hs = hypothesis_sources
-        n_hs = len(hs)
-        ras_h = np.array([s['ra'] for s in hs], dtype=np.float64)
-        decs_h = np.array([s['dec'] for s in hs], dtype=np.float64)
-
-        max_sep = 0.0
-        for i in range(n_hs - 1):
-            seps = angular_separation(ras_h[i], decs_h[i], ras_h[i+1:], decs_h[i+1:])
-            row_max = float(np.max(np.atleast_1d(seps)))
-            if row_max > max_sep:
-                max_sep = row_max
-
-    estimate = np.exp(-max_sep**2 / (2 * max(avg_error**2, 1e-10)))
-    return estimate
+    return float(np.exp(log_B))
 
 
 def _generate_hypotheses_all_catalogs(sources: List[Dict],
@@ -1864,11 +1974,8 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
     Optimizations vs. original:
     1. Pre-compute Cartesian coordinates per catalog (not per-source)
     2. Batch KD-tree queries: query all anchors in one call per catalog pair
-    3. Cache search radius (computed once, not per-query)
-    4. Pre-build index_map for estimate_B_pos_fast (not per-hypothesis)
-    5. Vectorized B_pos estimation avoids per-hypothesis SkyCoord creation
+    3. Cache per-pair chord distance limits (computed once, not per-query)
     """
-    n_sources = len(sources)
     max_hypotheses = config.get('max_hypotheses_per_group', 100000)
     absolute_min = config.get('min_bayes_factor_threshold', 1e-6)
     k_neighbors = config.get('knn_k', 10)
@@ -1876,23 +1983,6 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
     if 'random_seed' in config:
         random.seed(config['random_seed'])
         np.random.seed(config['random_seed'])
-
-    # ═══════════════════════════════════════════════════════════════
-    # PRE-COMPUTATION: Separation matrix (if group is small enough)
-    # ═══════════════════════════════════════════════════════════════
-    if n_sources <= config.get('separation_matrix_threshold', 300):
-        separation_matrix = precompute_separation_matrix(sources)
-        use_matrix = True
-    else:
-        separation_matrix = None
-        use_matrix = False
-
-    # Pre-build index_map ONCE (not per estimate_B_pos_fast call)
-    if use_matrix:
-        index_map = {(s['catalog_id'], s['source_id']): idx
-                     for idx, s in enumerate(sources)}
-    else:
-        index_map = None
 
     # ═══════════════════════════════════════════════════════════════
     # PRE-COMPUTATION: Cartesian coordinates and KD-trees per catalog
@@ -1994,9 +2084,7 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
 
         try:
             selected_sources = [random.choice(catalog_sources[cat]) for cat in selected_cats]
-            B_pos_est = _estimate_B_pos_fast_cached(
-                selected_sources, separation_matrix, index_map
-            )
+            B_pos_est = _estimate_B_pos_fast_cached(selected_sources)
             sample_B_pos.append(B_pos_est)
         except (IndexError, ValueError):
             continue
@@ -2056,10 +2144,7 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
                         if source_keys in unique_hypotheses:
                             continue
 
-                        # Quality check with cached index_map
-                        B_pos_est = _estimate_B_pos_fast_cached(
-                            hypothesis_sources, separation_matrix, index_map
-                        )
+                        B_pos_est = _estimate_B_pos_fast_cached(hypothesis_sources)
 
                         if B_pos_est >= dynamic_threshold:
                             unique_hypotheses[source_keys] = {
@@ -2088,6 +2173,7 @@ def _generate_hypotheses_all_catalogs(sources: List[Dict],
             'sources': hyp_dict['sources'],
             'catalog_ids': hyp_dict['catalog_ids'],
             'n_catalogs': hyp_dict['n_catalogs'],
+            'log_B_pos': -np.inf,
         })
 
     return final_hypotheses
@@ -2102,178 +2188,304 @@ def generate_hypotheses_smart_selection(sources: List[Dict],
                                         catalog_ids: List[int],
                                         config: Dict) -> List[Dict]:
     """
-    Smart catalog selection with HIERARCHICAL matching for 100+ catalogs.
+    Smart catalog selection for 100+ catalogs — structural rewrite 2026-04-20.
 
-    All catalogs are treated equally - each can be an anchor.
-    For each anchor:
-      1. Query ALL catalogs, rank by B_pos
-      2. Build hypothesis hierarchically: start with 2-way, add catalogs if they improve B_pos
+    Per-anchor pipeline:
+      Phase 1 (harvest): for each other catalog, keep top-k nearest sources
+                          within the per-pair search radius.
+      Phase 2 (greedy):  forward-grow the hypothesis by picking the candidate
+                          that maximises log(B_pos) at each step. Accept only
+                          if the joint log_B_pos strictly increases. Terminates
+                          naturally when no addition helps — the cap is only a
+                          safety ceiling. Catalog uniqueness enforced.
+      Phase 3 (swap):    local-search refinement — try replacing each member
+                          with any unused candidate; accept swaps that raise
+                          the joint log_B_pos. Iterate until convergence or
+                          max swap iterations.
+      Phase 4 (dedup):   frozenset of (catalog_id, source_id) deduplicates
+                          hypotheses across the anchor loop.
 
-    Complexity: O(N * k) per anchor instead of O(k^N) - LINEAR not EXPONENTIAL
+    Replaces the older greedy pipeline that used a broken approximation
+    (missing the w_0/w_n prefactor) plus an arbitrary 1.1× improvement gate,
+    which systematically rejected tight-σ (Gaia-precision) matches and was
+    path-dependent in the order of acceptance.
     """
-    max_n_way = config.get('max_n_way_match', 10)
+    max_n_way = int(config.get('max_n_way_match', 100))
     max_hypotheses = config.get('max_hypotheses_per_group', 100000)
-    min_B_pos_improvement = config.get('min_B_pos_improvement', 1.1)
+    candidates_per_catalog = int(config.get('candidates_per_catalog', 3))
+    max_swap_iters = int(config.get('hypothesis_swap_max_iterations', 5))
 
     n_sources = len(sources)
     n_catalogs = len(catalog_ids)
 
-    # Edge cases
-    if n_sources == 0:
-        return []
-    if n_catalogs < 2:
+    if n_sources == 0 or n_catalogs < 2:
         return []
 
-    # Small groups: use exhaustive (already symmetric)
+    # Small groups: exhaustive is already complete and symmetric
     if n_sources <= config.get('hypothesis_exhaustive_threshold', 20):
         return generate_hypotheses_exhaustive(catalog_sources, catalog_ids, max_hypotheses)
 
-    # ═══════════════════════════════════════════════════════════════
-    # BUILD KD-TREES (once per catalog)
-    # ═══════════════════════════════════════════════════════════════
+    # Build KD-trees + cache Cartesian coords once per catalog
     catalog_trees = {}
     catalog_source_lists = {}
-
+    catalog_cartesian = {}
     for cat_id in catalog_ids:
         cat_sources = catalog_sources.get(cat_id, [])
-        if cat_sources:
-            try:
-                coords = build_cartesian_coords(cat_sources)
-                catalog_trees[cat_id] = cKDTree(coords)
-                catalog_source_lists[cat_id] = cat_sources
-            except Exception:
-                continue
+        if not cat_sources:
+            continue
+        try:
+            coords = build_cartesian_coords(cat_sources)
+            catalog_trees[cat_id] = cKDTree(coords)
+            catalog_source_lists[cat_id] = cat_sources
+            catalog_cartesian[cat_id] = coords
+        except (ValueError, TypeError) as e:
+            print(f"  [warning] skipping catalog_id={cat_id} (KD-tree build failed: {e})")
+            continue
 
     valid_catalog_ids = list(catalog_trees.keys())
     if len(valid_catalog_ids) < 2:
         return []
 
-    # ═══════════════════════════════════════════════════════════════
-    # MAIN LOOP: SYMMETRIC ANCHORING WITH HIERARCHICAL MATCHING
-    # ═══════════════════════════════════════════════════════════════
+    # Safe dict-based angular_resolutions lookup — protects against
+    # non-contiguous catalog IDs silently falling back to 1.0 arcsec.
+    angular_resolutions_list = config.get('angular_resolutions') or []
+    resolutions_by_cat = {i: float(r) for i, r in enumerate(angular_resolutions_list)}
+    multiplier = config.get('search_radius_multiplier', 3.0)
+
     unique_hypotheses = {}
 
     for anchor_cat in valid_catalog_ids:
         anchor_sources = catalog_source_lists[anchor_cat]
+        anchor_coords_arr = catalog_cartesian[anchor_cat]
 
-        for anchor_source in anchor_sources:
-            anchor_coord = build_cartesian_coords([anchor_source])[0]
+        for anchor_pos, anchor_source in enumerate(anchor_sources):
+            # Pre-cached Cartesian coord for this anchor (no per-call rebuild)
+            anchor_coord = anchor_coords_arr[anchor_pos]
             anchor_sigma = anchor_source.get('pos_error', 1.0)
-
-            # Adaptive k based on anchor's position error
-            k_hypothesis = get_adaptive_k(anchor_sigma, config)
-
-            # Per-pair search radii computed inside the catalog loop below
-            angular_resolutions = config.get('angular_resolutions')
-            multiplier = config.get('search_radius_multiplier', 3.0)
-
             if not np.isfinite(anchor_sigma) or anchor_sigma <= 0:
                 anchor_sigma = 1.0
 
             # ─────────────────────────────────────────────────────────
-            # STEP 1: Query ALL other catalogs, get best match from each
+            # PHASE 1: Harvest top-k candidates per other catalog
             # ─────────────────────────────────────────────────────────
-            catalog_best_matches = []
-
+            candidates_by_cat = {}
             for other_cat in valid_catalog_ids:
                 if other_cat == anchor_cat:
                     continue
 
                 tree = catalog_trees[other_cat]
                 sources_list = catalog_source_lists[other_cat]
-
-                # BUG #1 FIX: Guard against empty sources_list or missing tree
                 if not sources_list or tree is None:
                     continue
 
-                k_query = min(k_hypothesis, len(sources_list))
+                k_query = min(candidates_per_catalog, len(sources_list))
                 if k_query == 0:
                     continue
 
-                # Per-pair search radius: r = multiplier * sqrt(sigma_anchor^2 + sigma_other^2)
-                sigma_other = angular_resolutions[other_cat] if other_cat < len(angular_resolutions) else 1.0
-                pair_radius = multiplier * math.sqrt(anchor_sigma**2 + sigma_other**2)
+                sigma_other = resolutions_by_cat.get(other_cat, 1.0)
+                pair_radius = multiplier * math.sqrt(anchor_sigma ** 2 + sigma_other ** 2)
                 pair_chord = angular_to_chord_distance(pair_radius)
 
                 distances, indices = tree.query(anchor_coord, k=k_query)
                 distances = np.atleast_1d(distances)
                 indices = np.atleast_1d(indices)
 
-                # Filter by per-pair search radius
                 valid_mask = distances <= pair_chord
                 if not np.any(valid_mask):
                     continue
 
-                valid_dists = distances[valid_mask]
-                valid_idxs = indices[valid_mask]
-
-                # BUG #2 FIX: Bounds checking on indices
                 matched = []
-                for i in valid_idxs:
+                for i in indices[valid_mask]:
                     idx = int(i)
                     if 0 <= idx < len(sources_list):
                         matched.append(sources_list[idx])
 
-                # BUG #3 FIX: Check for empty matched list
-                if not matched:
-                    continue
+                if matched:
+                    candidates_by_cat[other_cat] = matched
 
-                # Convert chord to arcsec for B_pos
-                best_sep = 2 * np.degrees(np.arcsin(np.clip(valid_dists[0]/2, -1, 1))) * 3600
-                best_B_pos = estimate_B_pos_for_ranking(anchor_source, matched[0], best_sep)
-
-                if best_B_pos > 0:
-                    catalog_best_matches.append((other_cat, best_B_pos, matched[0]))
-
-            if not catalog_best_matches:
+            if not candidates_by_cat:
                 continue
 
             # ─────────────────────────────────────────────────────────
-            # STEP 2: Rank catalogs by B_pos (best first)
+            # FLATTEN candidates + anchor into numpy arrays for the hot
+            # path. Phase 2/3 index into these arrays (cheap) instead of
+            # rebuilding arrays from dict lists on every evaluation.
+            # Index 0 is the anchor; remaining indices group by catalog.
             # ─────────────────────────────────────────────────────────
-            catalog_best_matches.sort(key=lambda x: x[1], reverse=True)
+            n_cands = sum(len(cl) for cl in candidates_by_cat.values())
+            n_total = 1 + n_cands
+            arr_ras = np.empty(n_total, dtype=np.float64)
+            arr_decs = np.empty(n_total, dtype=np.float64)
+            arr_sigmas = np.empty(n_total, dtype=np.float64)
+            arr_cats = np.empty(n_total, dtype=np.int64)
+            arr_sources = [None] * n_total
+            arr_keys = [None] * n_total
+
+            arr_ras[0] = anchor_source['ra']
+            arr_decs[0] = anchor_source['dec']
+            arr_sigmas[0] = anchor_source.get('pos_error', np.nan)
+            arr_cats[0] = int(anchor_source['catalog_id'])
+            arr_sources[0] = anchor_source
+            arr_keys[0] = (int(anchor_source['catalog_id']), anchor_source['source_id'])
+
+            cand_indices_by_cat = {}
+            next_idx = 1
+            for cat_id, cand_list in candidates_by_cat.items():
+                cat_indices = []
+                for cand in cand_list:
+                    arr_ras[next_idx] = cand['ra']
+                    arr_decs[next_idx] = cand['dec']
+                    arr_sigmas[next_idx] = cand.get('pos_error', np.nan)
+                    arr_cats[next_idx] = int(cand['catalog_id'])
+                    arr_sources[next_idx] = cand
+                    arr_keys[next_idx] = (int(cand['catalog_id']), cand['source_id'])
+                    cat_indices.append(next_idx)
+                    next_idx += 1
+                cand_indices_by_cat[int(cat_id)] = cat_indices
+
+            # Sanitize sigmas once (warn-once per catalog on fallback)
+            bad_sigma = ~np.isfinite(arr_sigmas) | (arr_sigmas <= 0)
+            if np.any(bad_sigma):
+                for bi in np.where(bad_sigma)[0]:
+                    ck = int(arr_cats[bi])
+                    if ck not in _POS_ERROR_FALLBACK_WARNED:
+                        _POS_ERROR_FALLBACK_WARNED.add(ck)
+                        print(f"  [warning] catalog_id={ck}: missing/invalid pos_error — falling back to 1.0 arcsec")
+                arr_sigmas = np.where(bad_sigma, 1.0, arr_sigmas)
 
             # ─────────────────────────────────────────────────────────
-            # STEP 3: HIERARCHICAL MATCHING
-            # Start with anchor, add catalogs one by one if they improve B_pos
+            # PHASE 2: Forward-greedy by log(B_pos) delta
+            # Accept strictly positive delta (trial > current). The cap
+            # is a safety ceiling — delta will naturally go negative for
+            # inconsistent additions and stop the loop.
+            #
+            # Ranking is on log(B_pos) alone rather than log(B_pos × B_phot / λ):
+            # λ and Ω are anchor-group constants across candidates, so ranking
+            # by B_pos is equivalent up to a constant factor. Photometry is
+            # weak or missing for most candidates and is re-scored by the full
+            # tournament in calculate_budavari_posteriors_streaming, which sees
+            # the complete odds. This keeps the hot path free of pixel_id
+            # plumbing and density-dict lookups.
             # ─────────────────────────────────────────────────────────
-            current_hypothesis = [anchor_source]
-            current_B_pos = 1.0
+            current_idx = [0]  # anchor at array index 0
+            current_log_B = 0.0  # log(1) for single source
+            used_cats = {int(arr_cats[0])}
+            used_source_keys = {arr_keys[0]}
 
-            for cat_id, match_B_pos, best_source in catalog_best_matches:
-                if len(current_hypothesis) >= max_n_way:
+            while len(current_idx) < max_n_way:
+                best_i = -1
+                best_trial_log_B = current_log_B
+
+                for cat_id, cand_indices in cand_indices_by_cat.items():
+                    if cat_id in used_cats:
+                        continue
+                    for i in cand_indices:
+                        trial = np.array(current_idx + [i], dtype=np.int64)
+                        trial_log_B = _calculate_log_B_pos_arrays(
+                            arr_ras[trial], arr_decs[trial], arr_sigmas[trial]
+                        )
+                        if trial_log_B > best_trial_log_B:
+                            best_trial_log_B = trial_log_B
+                            best_i = i
+
+                if best_i < 0:
                     break
 
-                trial_hypothesis = current_hypothesis + [best_source]
-                trial_B_pos = estimate_B_pos_for_hypothesis(trial_hypothesis)
+                current_idx.append(best_i)
+                current_log_B = best_trial_log_B
+                used_cats.add(int(arr_cats[best_i]))
+                used_source_keys.add(arr_keys[best_i])
 
-                # Only add if it improves B_pos (or if first addition)
-                if len(current_hypothesis) == 1 or trial_B_pos >= current_B_pos * min_B_pos_improvement:
-                    current_hypothesis = trial_hypothesis
-                    current_B_pos = trial_B_pos
+                # Emit each forward-greedy prefix as its own hypothesis. Tight
+                # sub-clusters (e.g. 4 sources at <0.005" separation) are walked
+                # through as intermediate states then absorbed into looser
+                # terminal bundles; without this emission they only appear inside
+                # a superset hypothesis and are orphaned when the superset loses
+                # greedy on a shared source. Frozenset dedup with max-log_B_pos
+                # tie-break: same prefix reachable from multiple anchors keeps
+                # the highest evaluated log(B_pos).
+                if config.get('emit_intermediate_hypotheses', True) and len(current_idx) >= 2:
+                    prefix_key = frozenset(arr_keys[j] for j in current_idx)
+                    existing = unique_hypotheses.get(prefix_key)
+                    if existing is None or current_log_B > existing['log_B_pos']:
+                        unique_hypotheses[prefix_key] = {
+                            'sources': [arr_sources[j] for j in current_idx],
+                            'catalog_ids': sorted(int(arr_cats[j]) for j in current_idx),
+                            'n_catalogs': len(current_idx),
+                            'log_B_pos': current_log_B,
+                        }
 
             # ─────────────────────────────────────────────────────────
-            # STEP 4: Save hypothesis if it has at least 2 sources
+            # PHASE 3: Swap refinement — local search, accept any swap
+            # that strictly raises log(B_pos). Anchor (index 0) stays.
             # ─────────────────────────────────────────────────────────
-            if len(current_hypothesis) >= 2:
-                source_key = frozenset(
-                    (s['catalog_id'], s['source_id']) for s in current_hypothesis
+            if len(current_idx) >= 3 and max_swap_iters > 0:
+                for _ in range(max_swap_iters):
+                    swapped = False
+                    for m_pos in range(1, len(current_idx)):
+                        m_arr_idx = current_idx[m_pos]
+                        m_cat = int(arr_cats[m_arr_idx])
+                        m_key = arr_keys[m_arr_idx]
+
+                        best_swap_i = -1
+                        best_swap_log_B = current_log_B
+                        trial_base = current_idx[:m_pos] + current_idx[m_pos + 1:]
+
+                        for cat_id, cand_indices in cand_indices_by_cat.items():
+                            # A swap-in candidate must come from either m's
+                            # catalog (replace m with a different source of
+                            # the same catalog) or from an unused catalog.
+                            if cat_id != m_cat and cat_id in used_cats:
+                                continue
+                            for i in cand_indices:
+                                if arr_keys[i] in used_source_keys:
+                                    continue
+                                trial = np.array(trial_base + [i], dtype=np.int64)
+                                trial_log_B = _calculate_log_B_pos_arrays(
+                                    arr_ras[trial], arr_decs[trial], arr_sigmas[trial]
+                                )
+                                if trial_log_B > best_swap_log_B:
+                                    best_swap_log_B = trial_log_B
+                                    best_swap_i = i
+
+                        if best_swap_i >= 0:
+                            used_source_keys.discard(m_key)
+                            used_cats.discard(m_cat)
+                            current_idx = trial_base + [best_swap_i]
+                            current_log_B = best_swap_log_B
+                            used_cats.add(int(arr_cats[best_swap_i]))
+                            used_source_keys.add(arr_keys[best_swap_i])
+                            swapped = True
+                            break  # restart scan from the beginning after a swap
+
+                    if not swapped:
+                        break
+
+            # ─────────────────────────────────────────────────────────
+            # PHASE 4: Dedup by frozenset of (catalog_id, source_id)
+            # ─────────────────────────────────────────────────────────
+            if len(current_idx) >= 2:
+                final_sources = [arr_sources[i] for i in current_idx]
+                final_cats = [int(arr_cats[i]) for i in current_idx]
+                # Invariant check: one source per catalog in the hypothesis
+                assert len(set(final_cats)) == len(final_cats), (
+                    "Phase 4 invariant violated: duplicate catalog in hypothesis"
                 )
-
-                if source_key not in unique_hypotheses:
+                source_key = frozenset(arr_keys[i] for i in current_idx)
+                existing = unique_hypotheses.get(source_key)
+                if existing is None or current_log_B > existing['log_B_pos']:
                     unique_hypotheses[source_key] = {
-                        'sources': current_hypothesis,
-                        'catalog_ids': sorted(s['catalog_id'] for s in current_hypothesis),
-                        'n_catalogs': len(current_hypothesis)
+                        'sources': final_sources,
+                        'catalog_ids': sorted(final_cats),
+                        'n_catalogs': len(final_cats),
+                        'log_B_pos': current_log_B,
                     }
 
-    # ═══════════════════════════════════════════════════════════════
-    # RETURN (limit if needed)
-    # ═══════════════════════════════════════════════════════════════
     all_hypotheses = list(unique_hypotheses.values())
 
     if len(all_hypotheses) > max_hypotheses:
-        all_hypotheses.sort(key=lambda h: h['n_catalogs'], reverse=True)
+        # Retain the strongest hypotheses by log(B_pos), not by catalog count
+        all_hypotheses.sort(key=lambda h: h.get('log_B_pos', -np.inf), reverse=True)
         all_hypotheses = all_hypotheses[:max_hypotheses]
 
     return all_hypotheses
@@ -2329,7 +2541,7 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
                                         pixel_id: int,
                                         photometric_distributions: Dict, 
                                         pixel_densities: Dict,
-                                        pixel_coverage: Dict) -> Tuple[List[Dict], float]:
+                                        pixel_coverage: Dict) -> Tuple[List[Dict], float, int]:
     """Memory-efficient streaming calculation - NO matrix storage"""
 
     # Generate all match hypotheses for this spatial group
@@ -2337,7 +2549,7 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
       spatial_group, config)
 
     if not all_hypotheses:
-        return [], 1.0
+        return [], 1.0, 0
 
     # Process each hypothesis with streaming distance calculation
     hypothesis_results = []
@@ -2353,20 +2565,43 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
         # Calculate max separation with streaming approach
         max_sep = calculate_max_separation_streaming(sources)
 
-        # Edge case: identical coordinates across catalogs are definitionally
-        # the same source. No physical mechanism produces distinct sources at
-        # exactly 0 arcsec separation; the density prior is not meaningful in
-        # this regime (independence assumption breaks down for shared-astrometry
-        # sources). Override B_total and match_probability so the match is not
-        # rejected by the post-hoc filter. Only fires when B_total > 0 to avoid
-        # overriding sentinel values from early-exit failure paths.
-        override_radius = config.get('exact_coordinate_match_override_radius', 1e-3)
-        if config.get('exact_coordinate_match_override', True) and max_sep < override_radius and bf_components['B_total'] > 0:
-            bf_components['B_total'] = max(bf_components['B_total'], 1e10)
-            bf_components['match_probability'] = bf_components['B_total'] / (bf_components['B_total'] + 1.0)
-
         result = {**hypothesis, **bf_components, 'max_separation': max_sep}
         hypothesis_results.append(result)
+
+    # Edge case: identical coordinates across catalogs are definitionally
+    # the same source. The independence assumption of the Budavari framework
+    # breaks down for shared-astrometry sources, and the post-hoc
+    # match_probability filter can reject legitimate sub-mas matches when
+    # lambda is large in dense fields. Floor B_total = max(B_total, 1e3) only
+    # on hypotheses that are top-natural for every source they contain
+    # (per-source local maxima). Per-hypothesis flooring lifts subset
+    # hypotheses above legitimate larger merges via group-normalised
+    # posterior_probability; per-group flooring loses disjoint sub-mas pairs.
+    # Local-max handles both: subset/superset (subset not local-max -> not
+    # floored) and disjoint pairs (each pair top-natural for its sources ->
+    # both floored). Floor of 1e3 is enough to clear the post-hoc threshold
+    # (match_probability ~= 0.999) without distorting downstream odds.
+    # NOTE: must run before the log_B_total computation below.
+    n_floored = 0
+    override_radius = config.get('exact_coordinate_match_override_radius', 1e-3)
+    if config.get('exact_coordinate_match_override', True) and hypothesis_results:
+        source_max_b = {}
+        for r in hypothesis_results:
+            b = r.get('B_total', 0.0)
+            for s in r['sources']:
+                key = (int(s['catalog_id']), int(s['source_id']))
+                if b > source_max_b.get(key, -np.inf):
+                    source_max_b[key] = b
+
+        for r in hypothesis_results:
+            b = r.get('B_total', 0.0)
+            if b <= 0 or r['max_separation'] >= override_radius:
+                continue
+            if all(b >= source_max_b[(int(s['catalog_id']), int(s['source_id']))]
+                   for s in r['sources']):
+                r['B_total'] = max(b, 1e3)
+                r['match_probability'] = r['B_total'] / (r['B_total'] + 1.0)
+                n_floored += 1
 
     # Calculate posteriors in log-space for numerical stability
     log_B_totals = []
@@ -2394,7 +2629,7 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
     # Null hypothesis posterior
     null_posterior = np.exp(-log_evidence)
 
-    return hypothesis_results, null_posterior
+    return hypothesis_results, null_posterior, n_floored
 
 def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
                                 pixel_id: int,
@@ -2544,7 +2779,7 @@ class MemoryGuard:
 
 def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                                     config: Dict,
-                                    shared_data_path: str) -> Tuple[set, List[Dict], int]:
+                                    shared_data_dir: str) -> Tuple[set, List[Dict], int]:
     """Parallel comprehensive Bayesian matching with memory-efficient chunked streaming.
 
     Spatial groups are loaded from disk one chunk at a time — only one chunk's worth of
@@ -2578,6 +2813,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     write_buffer = []
     PARQUET_FLUSH_SIZE = 500_000
     n_hypotheses = 0
+    total_floored = 0
     parquet_schema = None      # set from first batch; used to coerce subsequent batches
 
     def _flush_buffer():
@@ -2585,18 +2821,30 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
         if not write_buffer:
             return
         chunk_df = pd.DataFrame(write_buffer)
-        table = pa.Table.from_pandas(chunk_df, preserve_index=False)
         if parquet_schema is None:
+            table = pa.Table.from_pandas(chunk_df, preserve_index=False)
             parquet_schema = table.schema
             parquet_writer = pq.ParquetWriter(str(hypotheses_parquet), parquet_schema)
         else:
+            # Defensive: reorder/fill columns to match schema before cast.
+            # pandas DataFrame column order depends on first row's dict keys, so
+            # different hypothesis generators (exhaustive vs smart-selection) can
+            # produce batches with different column orderings. pa.Table.cast is
+            # positional + name-strict, so we align names explicitly here.
+            schema_names = [f.name for f in parquet_schema]
+            for name in schema_names:
+                if name not in chunk_df.columns:
+                    chunk_df[name] = None
+            chunk_df = chunk_df[schema_names]
+            table = pa.Table.from_pandas(chunk_df, preserve_index=False)
             table = table.cast(parquet_schema)
         parquet_writer.write_table(table)
         write_buffer.clear()
         del chunk_df, table
 
-    def _accumulate(hypotheses, null_posterior):
-        nonlocal n_hypotheses, encoded_ids_count
+    def _accumulate(hypotheses, null_posterior, n_floored):
+        nonlocal n_hypotheses, encoded_ids_count, total_floored
+        total_floored += n_floored
         for hyp in hypotheses:
             # Binary temp files for greedy selection
             posteriors_file.write(struct.pack('d', hyp['posterior_probability']))
@@ -2630,10 +2878,10 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
         executor = ProcessPoolExecutor(
             max_workers=n_cpus,
             initializer=_init_bayesian_worker,
-            initargs=(config, shared_data_path)
+            initargs=(config, shared_data_dir)
         )
     else:
-        _init_bayesian_worker(config, shared_data_path)
+        _init_bayesian_worker(config, shared_data_dir)
         executor = None
 
     try:
@@ -2666,15 +2914,15 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                         desc=f"B&S {chunk_label} (parallel)"
                     ):
                         if result is not None:
-                            group_results, null_posterior = result
-                            _accumulate(group_results, null_posterior)
+                            group_results, null_posterior, n_floored = result
+                            _accumulate(group_results, null_posterior, n_floored)
                             del group_results, result
                 else:
                     for task in tqdm(multi_tasks, desc=f"B&S {chunk_label} (serial)"):
                         result = process_single_spatial_group(task)
                         if result:
-                            group_results, null_posterior = result
-                            _accumulate(group_results, null_posterior)
+                            group_results, null_posterior, n_floored = result
+                            _accumulate(group_results, null_posterior, n_floored)
                             del group_results, result
 
             # Process single-source groups (no parallelism needed — trivial)
@@ -2698,7 +2946,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                     'max_separation': 0.0,
                     'group_size': 1,
                 }
-                _accumulate([isolated_hypothesis], 0.0)
+                _accumulate([isolated_hypothesis], 0.0, 0)
 
             total_multi += len(multi_tasks)
             total_single += len(single_groups)
@@ -2727,6 +2975,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     print(f"Total: {total_multi} multi-source groups + {total_single} isolated sources")
     print(f"Streamed {n_hypotheses} hypotheses to {hypotheses_parquet}")
+    print(f"Sub-mas safety-net floor fired on {total_floored} hypotheses")
 
     # Read back binary accumulators as numpy arrays
     posteriors_arr = np.fromfile(os.path.join(accum_dir, 'posteriors.bin'), dtype=np.float64)
@@ -2798,7 +3047,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     print(f"After match_probability threshold {posterior_threshold}: {len(selected_matches)} matches")
 
-    return close_call_set, selected_matches, n_hypotheses
+    return close_call_set, selected_matches, n_hypotheses, total_floored
 
 
 def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict]) -> List[Dict]:
@@ -3681,7 +3930,7 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
     return pd.DataFrame(unified_rows)
 
 
-def save_results(unified_catalog: pd.DataFrame, n_hypotheses: int, config: Dict, log_conversions: List[str] = None):
+def save_results(unified_catalog: pd.DataFrame, n_hypotheses: int, config: Dict, log_conversions: List[str] = None, n_floored: int = 0):
     """Save unified catalog (Parquet primary, optional CSV).
 
     Note: all_hypotheses.parquet is now written during matching (streamed in chunks)
@@ -3734,6 +3983,7 @@ def save_results(unified_catalog: pd.DataFrame, n_hypotheses: int, config: Dict,
         f.write(f"Match rate: {n_matches/len(unified_catalog)*100:.1f}%\n")
         if n_hypotheses > 0:
             f.write(f"Total hypotheses generated: {n_hypotheses}\n")
+        f.write(f"Sub-mas safety-net floor fired: {n_floored} hypotheses\n")
         if log_conversions:
           f.write(f"\nMagnitude Log Conversions:\n")
           for conversion in log_conversions:
@@ -3819,23 +4069,22 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
         del chunk
     print(f"  Serialized {n_total_groups} groups into {len(group_chunk_paths)} chunks → {group_chunk_dir}")
 
-    # Serialize shared read-only dicts to disk — free RAM before worker fork
+    # Write shared read-only data as mmap-backed binary blobs — one physical copy
+    # in the kernel page cache, shared by all workers via PROT_READ mmap.
+    # Replaces the per-worker pickle.load which duplicated ~10-12 GB × n_workers.
     shared_data_dir = tempfile.mkdtemp(prefix='lyra_shared_')
-    shared_data_path = os.path.join(shared_data_dir, 'shared_data.pkl')
-    with open(shared_data_path, 'wb') as f:
-        pickle.dump({
-            'photometric_distributions': photometric_distributions,
-            'pixel_densities': pixel_densities,
-            'pixel_coverage': pixel_coverage,
-        }, f, protocol=4)
+    n_catalogs_shared = len(config['catalog_files'])
+    _write_pixel_map_mmap('pixel_densities', pixel_densities, n_catalogs_shared, shared_data_dir)
+    _write_pixel_map_mmap('pixel_coverage',  pixel_coverage,  n_catalogs_shared, shared_data_dir)
+    _write_photometric_mmap(photometric_distributions, shared_data_dir)
     del photometric_distributions, pixel_densities, pixel_coverage
     gc.collect()
-    print(f"  Serialized shared dicts to {shared_data_path} and freed RAM")
+    print(f"  Wrote mmap-backed shared data to {shared_data_dir} and freed RAM")
 
     # Step 6: Bayesian matching (chunked — loads one chunk at a time)
     print("\n6. Running Bayesian matching...")
-    close_call_set, bayesian_matches, n_hypotheses = run_budavari_comprehensive_matching(
-        group_chunk_paths, config, shared_data_path)
+    close_call_set, bayesian_matches, n_hypotheses, n_floored = run_budavari_comprehensive_matching(
+        group_chunk_paths, config, shared_data_dir)
     # Clean up temp files
     shutil.rmtree(group_chunk_dir, ignore_errors=True)
     shutil.rmtree(shared_data_dir, ignore_errors=True)
@@ -3859,7 +4108,7 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     unified_catalog = create_unified_catalog(selected_matches, unmatched_sources, config, close_call_set, real_id_map, log10_converted_columns)
     print(f"Created unified catalog with {len(unified_catalog)} objects")
     print("\nSaving results...")
-    save_results(unified_catalog, n_hypotheses, config, log_conversions)
+    save_results(unified_catalog, n_hypotheses, config, log_conversions, n_floored)
     
     end_time = time.time()
     elapsed_time = end_time - start_time

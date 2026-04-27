@@ -1,5 +1,330 @@
 # LyRA v2.1 Changes Log
 
+## 2026-04-27 - Bug fix: Per-source local-max safety-net floor (replaces per-hypothesis 1e10 floor)
+
+### Problem
+Production AGN-DB run produced 15,417 disjoint <1″ pairs in the unified output — physically the same source split into separate rows at sub-arcsecond separations. ~99% of those pairs are at separations ≥0.001″ (so the `exact_coordinate_match_override_radius` of 1 mas does not fire on the pair itself), but the per-hypothesis floor was firing on a sub-mas *subset* of a larger spatial group and clamping that subset's `B_total` above the legitimate full N-way merge.
+
+### Root cause
+`calculate_budavari_posteriors_streaming` (lyra_main.py:2575-2578 pre-patch) applied `B_total = max(B_total, 1e10)` to every hypothesis whose `max_separation < 1 mas`, inside the per-hypothesis loop. Pathological case: in a group containing both a tight sub-mas 2-way subset (e.g., two Gaia-derived catalogs sharing astrometry) and a legitimate larger N-way merge whose natural `B_total < 1e10`, the per-hypothesis floor lifted the subset above the merge. The within-group log-sum-exp then gave the subset a higher `posterior_probability` (~0.91 vs ~0.09), the global greedy solver picked the subset, claimed its sources, and rejected the merge as a source-conflict — orphaning the rest of the merge at sub-arcsecond separations.
+
+### Fix (C+: per-source local maximum)
+Move the floor out of the per-hypothesis loop and apply it only to hypotheses that are top-natural-B_total for **every** source they contain (per-source local maxima). Floor lowered from 1e10 → 1e3 (still gives match_probability ≈ 0.999, well above the post-hoc 0.05 threshold; under C+ the floor is no longer competing for greedy ranking, only ensuring the post-hoc filter passes).
+
+```python
+# After hypothesis_results is fully populated, before the log_B_totals loop:
+n_floored = 0
+override_radius = config.get('exact_coordinate_match_override_radius', 1e-3)
+if config.get('exact_coordinate_match_override', True) and hypothesis_results:
+    source_max_b = {}
+    for r in hypothesis_results:
+        b = r.get('B_total', 0.0)
+        for s in r['sources']:
+            key = (int(s['catalog_id']), int(s['source_id']))
+            if b > source_max_b.get(key, -np.inf):
+                source_max_b[key] = b
+
+    for r in hypothesis_results:
+        b = r.get('B_total', 0.0)
+        if b <= 0 or r['max_separation'] >= override_radius:
+            continue
+        if all(b >= source_max_b[(int(s['catalog_id']), int(s['source_id']))]
+               for s in r['sources']):
+            r['B_total'] = max(b, 1e3)
+            r['match_probability'] = r['B_total'] / (r['B_total'] + 1.0)
+            n_floored += 1
+```
+
+### Behavior across cases
+- **Subset/superset, only subset sub-mas, superset has higher natural** → subset is not local-max for its sources (superset wins) → not floored. Superset wins greedy by natural ranking. **Bug fixed.**
+- **Disjoint sub-mas pairs {A,B} and {C,D} (no shared sources)** → cross-pair hypotheses {A,C}/{B,D} have low natural B_total (chi² blows up at the 0.5″ cross-distance), so {A,B} is top-natural for sources A,B and {C,D} is top-natural for sources C,D → both floored. **Disjoint case preserved** (this is what union-find on shared-source edges would have got wrong, since cross-pair hypotheses bridge the components).
+- **Lone sub-mas match in dense field with high λ** → top-natural for both sources → floored. **Original safety-net intent preserved.**
+- **Hierarchical: {A,B} sub-mas natural 1e5, {A,B,C} sub-mas natural 1e8** → {A,B,C} top-natural for all 3 sources → floored. {A,B} loses on A,B → not floored. Greedy picks superset.
+
+### Counter / observability (refinement 3)
+`calculate_budavari_posteriors_streaming` now returns a 3-tuple `(results, null_posterior, n_floored)`. `process_single_spatial_group` propagates the count. `_accumulate` in `run_budavari_comprehensive_matching` tallies a `total_floored` nonlocal counter (same pattern as `n_hypotheses`). Result reported via:
+- stdout: `Sub-mas safety-net floor fired on N hypotheses` after Phase 1.
+- `results/execution_log.txt`: `Sub-mas safety-net floor fired: N hypotheses` alongside `Total hypotheses generated`.
+
+`run_budavari_comprehensive_matching` returns 4-tuple `(close_call_set, selected_matches, n_hypotheses, total_floored)`. `save_results` accepts new `n_floored: int = 0` param.
+
+### Multi-agent review
+- **Python architect**: clean, idiomatic, two-pass O(K·S) is the right algorithm. Style consistent with surrounding code (`int()` casts on dict keys match the 2026-02-13 numpy.int64 fix pattern). Approved.
+- **Bug hunter**: 4 findings reviewed. Issue #10 (alleged CRITICAL `KeyError` at the `source_max_b[key]` lookup) is a **false positive** — bug-hunter assumed a `b > 0` skip in loop 1 that doesn't exist; the first loop iterates unconditionally and `0 > -np.inf` is True, so every source enters `source_max_b`. Issue #3 (sentinel paths with `B_phot=-99` could be floored) — investigated and rejected: those paths fire specifically in dense fields where λ dominates B_n, which is exactly the case the safety net is designed to handle. Filtering on `B_phot != -99` would re-introduce the original 2026-04-07 bug. Issues #5/#6 (tie-breaking, ULP asymmetry) — deterministic in CPython, frozenset dedup prevents the duplicate case. Patch positioning, in-place mutation, source-key uniqueness, concurrency, parquet compatibility, greedy-solver compat — all correct.
+- **Astrophysics validator**: per-source local-max is scientifically defensible, equivalent to "this hypothesis is the MAP explanation for every source it contains" — aligns with Budavári & Szalay 2008 §4 and Pineau et al. 2017 §3.4. "ALL sources" requirement is right. Strong recommendation: lower floor 1e10 → 1e3 — applied. Residual scientific concern: shared-astrometry chains where A=B and B=C but A≠C (Pineau 2017 §5 non-transitivity) — neither {A,B} nor {B,C} is top-natural for B, both lose the floor. Rare, worth a counter — added. Future v3 work: hierarchical posteriors per Budavári & Loredo 2015.
+
+### S82 verified
+62,884 groups (unchanged), **73,356 matches** (vs 73,355 baseline pre-patch, +1 within ±1-2 random-sample n(m) noise envelope), 278,478 objects, ~1m40s. **3 hypotheses floored** in S82 (small count expected: only 3 catalogs, few shared-astrometry pairs; this metric is meaningful at 100+ catalogs). No errors, no warnings. Smart-selection doesn't activate for S82 (n_catalogs=3 < threshold=6) so the patch is exercised through the exhaustive path only.
+
+---
+
+## 2026-04-25 - Feature: Smart-selection emits intermediate forward-greedy prefixes
+
+### Problem
+Production run on the 100+ catalog AGNDB pipeline produced 5,473,870 sources (66.6%) tagged `group_id=-1` unmatched, including ~116,000 close pairs (<1″) from disjoint catalog origins — clearly the same physical source. Concrete case: a hotspot at (RA=136.255221°, Dec=0.375184°) with 4 sources at <0.005″ separation across catalogs 32 (Gaia_unWISE), 100 (Quaia), 109 (CatGlobe), 116 (DESI_DR1) all became orphaned despite landing in the same spatial group (`group_id=129661`, 41 sources, 13 catalogs).
+
+### Root cause
+`generate_hypotheses_smart_selection` Phase 2 (forward-greedy expansion from each anchor, lines ~2362-2390) emits **only the terminal maximal hypothesis per anchor**. Every intermediate prefix — including tight sub-clusters — is walked through and discarded. For group 129661, the forward-greedy from anchor `32:1642548` walked through `{32:1642548, 100:756173, 109:691845, 116:1084165}` (4-way at log_B_pos=90.42) at step 4, then absorbed cats 2/8/45/117 into the bundle by step 8. Only the 8-way was emitted. The 8-way shared source `117:299960` with a competing 12-way (different sources for cats 32/100/109/116, log_B_pos=297.92), lost greedy on conflict, and the 4 hotspot sources became orphans because they appeared in no other hypothesis.
+
+The exhaustive generator (used for groups ≤ 20 sources) emits all subset combinations by construction. Smart-selection's terminal-only behavior was the anomaly, not the norm. Both Budavári & Szalay (2008) and Pineau et al. (2017) enumerate subset hypotheses explicitly — emitting subsets is the canonical approach.
+
+### Fix
+Inside Phase 2 forward-greedy `while`-loop, after `current_idx.append(best_i)` (line 2390), emit the current prefix as a standalone hypothesis. Frozenset dedup with **max-log_B_pos tie-break** (same prefix reachable from multiple anchors keeps the highest evaluated value). Also fixed Phase 4 (line ~2449) to use the same max-log_B_pos dedup instead of first-writer-wins — that bug existed pre-patch but was multiplied by the new collision surface.
+
+```python
+# After current_idx.append(best_i) etc. in Phase 2 while-loop:
+if config.get('emit_intermediate_hypotheses', True) and len(current_idx) >= 2:
+    prefix_key = frozenset(arr_keys[j] for j in current_idx)
+    existing = unique_hypotheses.get(prefix_key)
+    if existing is None or current_log_B > existing['log_B_pos']:
+        unique_hypotheses[prefix_key] = {
+            'sources': [arr_sources[j] for j in current_idx],
+            'catalog_ids': sorted(int(arr_cats[j]) for j in current_idx),
+            'n_catalogs': len(current_idx),
+            'log_B_pos': current_log_B,
+        }
+```
+
+### Configuration
+New flag `emit_intermediate_hypotheses` (default `true`). Validator added in config-loading block (lines ~270-274). `config.yaml` entry added beside the other smart-selection params. Set `false` for bit-exact reproducibility with pre-2026-04-25 output.
+
+### Quantitative validation (run by the proposing instance, pre-patch)
+- Single-group test on group 129661: baseline 6 hypotheses, target 4-way absent. Patched 156 hypotheses, target 4-way present at log_B_pos=90.42. Greedy simulation: baseline orphans all 4 hotspot sources; patched merges them via a 6-way (extends 4-way with cats 2 and 45 at <0.04″, log_B_pos=145.34) — physically correct.
+- 100-group sample: hypothesis count grew mean 8.7×, median 4.7×, p99 49.4×. Long-tailed distribution; per-group wall time of `generate_hypotheses_smart_selection` itself: 147ms → 149ms (negligible — emission is cheap).
+- Pipeline extrapolation (production-scale, 100+ catalogs): 187M hypotheses → ~1.07B; parquet 18 GB → ~100 GB; Stage 4 runtime 6h 34m → ~25-40h.
+
+### Multi-agent review
+- **Astrophysics validator**: scientifically sound. The 4-way and 8-way superset are mutually exclusive physical claims, not double-counting. Per-group posterior normalization is self-correcting; greedy uses match_probability (group-independent). Long-tail growth is justified — dense regions genuinely have more candidate physical claims to adjudicate. Astro flagged a future-work alternative: explicit hierarchical sub-clustering (single-linkage at σ-weighted cut) BEFORE hypothesis generation, which would limit blowup to ~2-3× — bigger redesign, not pursued now.
+- **Bug hunter**: flagged 4 issues. Bug 2 (first-writer wins on frozenset dedup) and the same bug in Phase 4 — fixed via max-log_B_pos tie-break. Bug 3 (RAM peak before post-hoc cap) — theoretical at S82 scale, watch in production. Bug 1 (pre-swap entry blocks Phase 4 when swap converges) — currently harmless since values agree, structurally fragile, accepted. Bug 4 (stale log_B_pos on emitted prefixes after Phase 3 swaps an earlier member) — emitted prefix is a valid hypothesis at its frozen point, not actually a bug.
+
+### Verification (S82, no smart-selection activation since n_catalogs=3 < threshold=6)
+- 62,884 groups, **73,358 matches** (+4 vs prior 73,354 — slightly above ±1-2 noise envelope but smart-selection doesn't run for S82, so this is run-to-run variance from random n(m) sampling), 278,475 objects, **1m39.5s**. No errors.
+- The fix is exercised only at production scale where smart-selection activates.
+
+---
+
+## 2026-04-22 - Bug fix: parquet schema mismatch in streaming hypothesis writer
+
+### Problem
+Production run on 2026-04-22 died at Stage 6 chunk 1 (~36% into the chunk, after ~2h20m elapsed) with a PyArrow `ValueError` from `table.cast(parquet_schema)` inside `_flush_buffer`. Root cause: three distinct hypothesis generators emit dicts with **different key sets** —
+- `generate_hypotheses_exhaustive` (line 1810): `{sources, catalog_ids, n_catalogs}` — no `log_B_pos`
+- `_generate_hypotheses_all_catalogs` (K-NN, line 2164-2168): `{sources, catalog_ids, n_catalogs}` — `B_pos_estimate` is computed internally but stripped before return
+- `generate_hypotheses_smart_selection` (line 2448-2453): `{sources, catalog_ids, n_catalogs, log_B_pos}` — introduced by the 2026-04-20 smart-selection rewrite
+
+Downstream merge at `calculate_budavari_posteriors_streaming` line 2551 (`result = {**hypothesis, **bf_components, 'max_separation': ...}`) preserves the generator's key order. `_accumulate` writes rows into `write_buffer`. `pd.DataFrame(write_buffer)` builds column order from the first row's dict keys, with later-discovered keys appended at the tail. So batch N's column ORDER depends on which generator produced the first row of that batch. `pa.Table.from_pandas(...).cast(parquet_schema)` is positional with name-match enforcement → mismatching column order → `ValueError`.
+
+In any run with >6 catalogs, groups with ≤20 sources route to exhaustive and groups with >20 sources route to smart-selection, so both shapes are guaranteed to land in the same `write_buffer`. The bug is latent on the S82 3-catalog config (smart-selection never activates) and was not caught by the 2026-04-20 or 2026-04-21 regression runs.
+
+### Fixes
+
+**1. Normalize dict shape at the source (primary fix)**
+- `generate_hypotheses_exhaustive` (line 1813): added `'log_B_pos': -np.inf` to the hypothesis dict
+- `_generate_hypotheses_all_catalogs` final-return block (line ~2168): added `'log_B_pos': -np.inf` to the stripped output dict
+- `-np.inf` (not `None`) so the parquet column stays `float64` and downstream `sort(key=lambda h: h['log_B_pos'])` still orders correctly — these paths didn't compute B_pos so they rank last, which is the correct semantic
+
+**2. Defensive column reordering in `_flush_buffer` (insurance, line ~2766-2790)**
+- After the first batch sets `parquet_schema`, subsequent batches now explicitly reorder `chunk_df` columns to match `[f.name for f in parquet_schema]` before `pa.Table.from_pandas`. Any missing columns are filled with `None`.
+- Catches any future schema-drift regression at the I/O boundary, not just this specific `log_B_pos` case
+
+### Verification
+S82 regression:
+- 62,884 spatial groups (unchanged)
+- **73,354 matches** (vs 73,353 prior, +1 — within ±1-2 random-pair n(m) non-determinism envelope)
+- 278,479 objects (unchanged)
+- **1m42.3s** (vs 1m39.3s prior — within noise)
+- No errors, no `ValueError`, no tracebacks
+
+S82 exercises the exhaustive path exclusively (3 catalogs ≤ `smart_catalog_selection_threshold: 6`), so this regression confirms the exhaustive dict shape change is backward-compatible. Smart-selection path is covered by the 2026-04-20 regression which already emitted `log_B_pos`.
+
+---
+
+## 2026-04-21 - Memory fix: mmap-backed shared data (eliminates 24×-duplication at worker startup)
+
+### Problem
+Production AGNDB run on 2026-04-21 aborted at Stage 4 chunk 1 of 55 (1.8% progress) with `MemoryGuard` firing after a 286 GB spike in 5 minutes. Machine: 40 cores, 376 GB RAM, 115 catalogs, `n_cpus: 24`, `healpix_nside: 256`. The parent process was stable at 32 GB; the spike coincided exactly with worker startup. Root cause: `_init_bayesian_worker` called `pickle.load(shared_data.pkl)` in every worker, deserializing **10–12 GB of Python dicts into each worker's private heap**. At 24 workers that's ~288 GB of duplicated read-only data — 24× the logical content, all sitting in separate copies of the same nested-dict structures (`pixel_densities`, `pixel_coverage`, `photometric_distributions`). Neither `memory_guard_gb` nor fork copy-on-write could mitigate this: the parent `del`d the data before fork, and Python refcount writes would have defeated COW anyway. The memory guard was a safety net, not a fix.
+
+### Changes to `lyra_main.py`
+
+**1. New `MmapPixelMap` class (lines ~1524-1556)**
+- Dense 2D `float64` numpy view over a mmap'd binary blob, shape `(n_pixels_nonempty, n_catalogs)`, with a `{pixel_id: row_index}` Python dict for lookup
+- Read-only via `mmap.mmap(fd, 0, prot=mmap.PROT_READ)` — the kernel page cache stores one physical copy; every worker that `mmap`s the same file shares those pages
+- API: `pmap.contains(pid)` and `pmap.get(pid, cid, default=...)` replace the old `pid in pmap` / `pmap[pid].get(cid, default)` idiom
+- `__bool__` returns True so legacy truthy checks (`if pixel_densities and ...` at line 2456) still work
+
+**2. New `MmapPhotometricDistributions` class (lines ~1559-1601)**
+- Concatenated binary blob of `(hist, col1_bins, col2_bins)` float64 arrays for every `(kind, pair_key)` entry, with a JSON offset map
+- Workers rebuild a tiny `{'q': {pair_key: {'hist': view, 'col1_bins': view, 'col2_bins': view}}, 'n': {...}}` dict of mmap views; the arrays themselves are zero-copy shared
+- Preserves exact dict-of-dict-of-arrays access pattern → `calculate_photometric_bayes_factor` and `evaluate_histogram_probability` need **zero changes**
+- Implements `__contains__` and `__getitem__` so `'q' in obj` and `obj['q'][pair_key]` still work
+- `n_samples` metadata discarded (only used by the cold-path plot saver, which runs before mmap conversion)
+
+**3. New `_write_pixel_map_mmap` / `_write_photometric_mmap` serializers (lines ~1604-1680)**
+- Parent-side helpers that flatten the dicts into the binary+JSON layout
+- `arr.tofile(bin_path)` for raw float64 bytes; JSON metadata held in a separate `.meta.json` file per layout
+- Empty entries in `pixel_map[pid]` become zero rows in the dense array (`max(rho, 1e-10)` clip in `calculate_spurious_rate` handles the rest, same as legacy `0.0` stored value)
+
+**4. Rewired `_init_bayesian_worker` (lines ~1695-1716)**
+- Signature: `(config, shared_data_path)` → `(config, shared_data_dir)`
+- Body replaces `pickle.load` with three `Mmap*` constructors pointing at per-layout `.bin` / `.meta.json` files in the shared dir
+- Mmap lifetime is process lifetime — OS reclaims on worker exit; no explicit close needed (adding `__del__` would be a double-close footgun between `_arr` numpy refs and the mmap handle)
+
+**5. `calculate_spurious_rate` (lines ~1294-1330)**
+- Added `isinstance(pixel_densities, MmapPixelMap)` branch so legacy dict + new mmap paths coexist
+- Hot-path reads: `pixel_densities.contains(pid)` / `pixel_densities.get(pid, cid, default=1.0)` for workers; original dict lookup for pre-fork callers
+- Keeps `default=1.0` semantics from the original `.get(cat_id, 1.0)` fallback for out-of-range cat_ids (the build path always writes 0.0 for in-range-but-empty, so the default only kicks in on invalid cat_id)
+
+**6. `run_budavari_comprehensive_matching` (line ~2730)**
+- Signature: `shared_data_path: str` → `shared_data_dir: str`; both initializer and serial-fallback call sites updated
+
+**7. `run_lyra_pipeline` (lines ~4006-4020)**
+- Replaces the `pickle.dump({...}, shared_data.pkl)` block with three `_write_*_mmap` calls
+- Same `shutil.rmtree(shared_data_dir, ignore_errors=True)` cleanup after matching — no new cleanup code needed
+
+### Scientific equivalence
+Access pattern is semantically identical: both paths read the same `(pixel_id, cat_id) → density` and `(kind, pair_key) → {hist, col1_bins, col2_bins}` lookups. Values round-trip bit-identically through `float64` numpy serialization.
+
+### Verification
+S82 regression (`echo "y" | python lyra_main.py config.yaml`):
+- 62,884 spatial groups (unchanged)
+- **73,353 matches** (vs 73,355 prior run; -2 within documented ±1-2 random-pair n(m) non-determinism envelope — see `MEMORY.md` parallelism notes)
+- 278,479 total objects (+1 within noise)
+- Runtime **1m39.3s** (baseline 1m42.7s, -3.4s)
+- No errors, no warnings, temp dir auto-cleaned after pipeline exit
+
+### Expected impact on production AGNDB (115 catalogs, nside=256, 24 workers)
+- Per-worker incremental cost: ~100 MB (dict for `pixel_id_to_row` + mmap metadata), down from ~12 GB
+- Shared content in kernel page cache: ~3 GB (one copy, regardless of worker count)
+- Peak matching RAM: ~4 GB total, down from ~288 GB. Removes the coupling between `n_cpus` and RAM headroom
+- Worker startup: mmap attach is near-instant vs ~5 min per-worker `pickle.load` of a 10+ GB file → substantial Stage 4 wall-time savings on top of the memory fix
+
+### Why mmap over alternatives
+| Approach | Verdict |
+|---|---|
+| Raise `memory_guard_gb`, lower `n_cpus` | Stopgap — halves throughput, still fragile |
+| Rely on fork copy-on-write | Refcount writes defeat COW for nested dicts within minutes |
+| `multiprocessing.shared_memory` | Viable but heavier (explicit reattach per worker, lifetime management) |
+| **Read-only mmap + numpy views** | **Kernel handles sharing, zero-copy, survives fork/spawn, trivial lifetime** |
+
+---
+
+## 2026-04-21 - Publication-readiness pass: RA wraparound fix (production path), cleanup, perf refactor, latent-hazard hardening
+
+### Problem
+Four specialized agents (astrophysics-validator, bug-hunter, performance-optimizer, python-code-architect) reviewed the 2026-04-20 rewrite and flagged one blocking correctness issue plus a set of cleanup / performance / robustness items. The 2026-03-06 RA wraparound fix had been applied to `calculate_log_B_pos` (the new smart-selection helper) but NOT to `calculate_pineau_position_likelihood`, the production posterior function. Net effect: hypotheses that smart-selection correctly promoted could still be silently killed by χ² → ∞ at RA ≈ 0° inside the final Budavári tournament. In addition the code carried dead config (`separation_matrix_threshold`, `knn_k_hypothesis_min`/`max`, `adaptive_k_sigma_threshold`), dead helpers (`precompute_separation_matrix`, `get_adaptive_k`, `get_search_radius_for_anchor`), silently-clipped log-B values, per-anchor Cartesian rebuild in smart-selection, and no warn-once guard for bad σ values.
+
+### Changes to `lyra_main.py`
+
+**1. RA wraparound in production posterior (`calculate_pineau_position_likelihood`, lines ~1400-1492) — BLOCKING fix**
+- RA mean replaced linear `Σ w_i ra_i / Σ w_i` with circular `arctan2(Σ w_eff sin RA, Σ w_eff cos RA) % 360` where `w_eff = w_i × cos²(dec_i)`
+- `Δra` now uses `((ra − ra_mean + 180) % 360) − 180` instead of plain subtraction — correctly handles groups straddling RA = 0° / 360°
+- Mirrors the 2026-03-06 fix and the 2026-04-20 `calculate_log_B_pos` formulation for internal consistency
+
+**2. New `_calculate_log_B_pos_arrays(ras, decs, sigmas_arcsec)` (lines ~1730-1798)**
+- Numpy-array-based core: accepts pre-extracted float64 arrays, returns `log(B_pos)` scalar
+- No dict access, no per-call list comprehension overhead — critical for hot loop inside `generate_hypotheses_smart_selection`
+- `calculate_log_B_pos(sources)` refactored into a thin dict wrapper that extracts arrays once, sanitizes σ with warn-once per catalog, then delegates
+
+**3. Warn-once on bad `pos_error` (module-level `_POS_ERROR_FALLBACK_WARNED: set`)**
+- Previously a source with `pos_error ≤ 0` or NaN silently fell back to a default — now emits `warnings.warn` exactly once per catalog, so pipelines can detect upstream data issues without drowning logs
+
+**4. Explicit overflow branches in `_estimate_B_pos_fast_cached` (lines ~1805-1826)**
+- Replaced `exp(clip(log_B, -700, 700))` with explicit branches: `+inf` → return `+inf`, `< -700` → return `0.0`, else `exp(log_B)`. No more silently clipped numerically-infinite log-B values
+
+**5. Smart-selection hot-path refactor in `generate_hypotheses_smart_selection` (lines ~1965-2200)**
+- Pre-computed `catalog_cartesian[cat_id]` dict cached alongside the KD-trees (one-time cost, reused for all anchor lookups). Previously `build_cartesian_coords([anchor_source])` ran per anchor per catalog.
+- After Phase 1 harvest, anchor + candidates flattened into numpy arrays `arr_ras`, `arr_decs`, `arr_sigmas`, `arr_cats` (plus parallel `arr_sources`, `arr_keys`). Phase 2 / Phase 3 iterate on integer indices; each log-B evaluation is `_calculate_log_B_pos_arrays(arr_ras[trial], arr_decs[trial], arr_sigmas[trial])` via fancy indexing. Replaces the previous per-call `[sources_dict...]` list rebuild
+- Narrowed `except Exception` in anchor KD-tree lookup → `except (ValueError, TypeError)` with diagnostic `warnings.warn`. Real errors now surface instead of being absorbed
+- `resolutions_by_cat = {i: float(r) for i, r in enumerate(...)}` dict lookup replaces repeated `angular_resolutions_list[cat_id]` indexing
+- `sigmas` sanitized once at array-build with the same warn-once guard as `calculate_log_B_pos` — avoids repeated clipping inside the hot loop
+- Assertion `assert len(set(final_cats)) == len(final_cats)` before Phase 4 dedup catches any regression that would let the same catalog appear twice in a hypothesis
+- `log_B_pos` now stored in each hypothesis dict (populated from Phase 2/3 score, avoids recomputation downstream)
+- Fallback truncation sort key changed from `n_catalogs` desc → `log_B_pos` desc (aligns with "keep the best-supported hypotheses" intent when the safety ceiling bites)
+
+**6. Dead code removal**
+- Deleted `get_adaptive_k` (lines 1696-1710) and `get_search_radius_for_anchor` (lines 1713-1727) — unused after the 2026-04-20 smart-selection rewrite replaced per-anchor adaptive-k with uniform `candidates_per_catalog`
+- Deleted `precompute_separation_matrix` (lines 128-159) — last user was removed when hypothesis ranking moved to log-space
+- Removed 2 dead params (`separation_matrix`, `index_map`) from `_estimate_B_pos_fast_cached` and both call sites in `_generate_hypotheses_all_catalogs`
+- Removed "Adaptive K" line from `print_configuration_summary` (referenced deleted config)
+
+**7. Config validator cleanup (lines ~275-322)**
+- Removed defaults + validator blocks for `knn_k_hypothesis_min`, `knn_k_hypothesis_max`, `adaptive_k_sigma_threshold`, `separation_matrix_threshold`
+- Kept `max_n_way_match`, `candidates_per_catalog`, `hypothesis_swap_max_iterations` which are actually read downstream
+
+### Changes to `config.yaml`
+- Removed `separation_matrix_threshold: 500`, `knn_k_hypothesis_min: 4`, `knn_k_hypothesis_max: 6`, `adaptive_k_sigma_threshold: 2.0`
+
+### Verification
+Unit test: `calculate_log_B_pos` vs refactored `calculate_pineau_position_likelihood` on 3-source case → still matches to 1.69e-9 relative precision.
+
+S82 regression (`echo "y" | python lyra_main.py config.yaml`):
+- 62,884 spatial groups (unchanged)
+- **73,355 matches** (vs 73,354 on 2026-04-20 baseline, +1; within circular-mean numerical noise)
+- 278,478 total objects (unchanged)
+- Runtime **1m42.7s** (baseline 1m42s — within timing noise)
+- No errors, no warnings, no `_POS_ERROR_FALLBACK_WARNED` triggers → S82 σ values are all clean
+
+### Scientific justification
+The RA-wraparound χ² bug is silent (sources at RA ≈ 0° simply don't match) and was visible only in AGNDB-style datasets where a group straddles RA = 0°. A χ² formula that measures Δra = 359.999° when the sources are actually 0.001° apart is catastrophically wrong for Bayesian posteriors. Applying the fix to every function that computes a Bayesian position factor — not just the new smart-selection helper — is a correctness prerequisite for publication. The remaining items (cleanup, perf, warn-once, explicit overflow branches) don't change results but remove silent-failure modes and prepare the codebase for 100+-catalog AGNDB runs where per-anchor Cartesian rebuild becomes a real cost.
+
+---
+
+## 2026-04-20 - Structural rewrite: Hypothesis B_pos formula + smart-selection pipeline (tight-σ heuristic bug fix)
+
+### Problem
+`estimate_B_pos_for_hypothesis` (and its K-NN sibling `_estimate_B_pos_fast_cached`) used an `exp(-max_sep² / (2·avg_err²))` approximation that dropped both the Budavári 2^(n-1) multiplicity factor and the √[det(Σ)/∏det(V_i)] prefactor. The prefactor is exactly the `w_0/w_n = ∏w_i/Σw_i` term that *rewards* tight-σ matches — without it, Gaia-precision cross-matches were systematically ranked below loose-σ candidates, and the smart-selection greedy loop would refuse valid n-way extensions. A separate hard cap `max_n_way_match: 10` plus an arbitrary `1.1× improvement gate` on pairwise score compounded the bug: in AGNDB-style runs where the same source appears in 100+ catalogs, the pipeline silently truncated to 10-way matches and rejected many of the remaining extensions on unit-mismatched ratios. The greedy loop itself was path-dependent — the order of acceptance determined which candidates survived, so "best N" was never guaranteed.
+
+### Changes to `lyra_main.py`
+
+**1. New helper `calculate_log_B_pos(sources)` (lines ~1730-1798)**:
+- Full Pineau + Budavári formula in log space: `log(B_pos) = ½(log det Σ − log ∏ det V_i) − ½ χ² + (n−1) log 2`
+- 2D isotropic covariance: `det Σ = (Σw_i)^-2`, `∏ det V_i = ∏σ_i^4` (all in radians)
+- RA circular mean via `arctan2(Σ w sin RA, Σ w cos RA)` and wraparound-safe `Δra = (ra − ra_mean + 180) % 360 − 180` — handles groups straddling RA=0°
+- Per-source cos(dec) weighting of RA metric (consistent with `calculate_pineau_position_likelihood`)
+- Clips σ to `[1e-10, 1e10]` arcsec; returns `0.0` for n<2 (no positional constraint), `-inf` on degenerate weights
+- Log-space arithmetic keeps value finite for n=100+ where linear `B_pos` would overflow float64 (verified: n=100 tight-σ → log_B ≈ 3398)
+- Matches `calculate_pineau_position_likelihood` to 1.69e-9 relative precision on the 3-source regression check
+
+**2. Rewrote `_estimate_B_pos_fast_cached` (lines ~1805-1826)** as a thin wrapper:
+- Calls `calculate_log_B_pos` and returns `exp(clip(log_B, -700, 700))` in linear space for backward compatibility with existing ranking call sites in `_generate_hypotheses_all_catalogs`
+- `separation_matrix` / `index_map` parameters retained for signature compatibility but no longer used
+- Removes the old broken approximation; K-NN path now uses the same geometric evidence as the full formula
+
+**3. Full rewrite of `generate_hypotheses_smart_selection` (lines ~2072-2290)**:
+- **Phase 1 (harvest)**: per anchor, query KD-tree of each other catalog for top-`candidates_per_catalog` (default 3) nearest sources within the per-pair search radius `r_AB = multiplier × √(σ_A² + σ_B²)` (chord-distance filter)
+- **Phase 2 (forward-greedy)**: at each step, pick the candidate across all unused catalogs that maximises joint `log(B_pos)`; accept only if strictly positive delta. Terminates naturally when no addition helps — `max_n_way_match` is a safety ceiling, not a target. Catalog uniqueness enforced.
+- **Phase 3 (swap refinement)**: local search, up to `hypothesis_swap_max_iterations` passes (default 5). For each non-anchor member, try replacing with any unused candidate (from member's own catalog or an unused catalog); accept swaps that strictly raise `log(B_pos)`. Break early when a full pass finds no improvement.
+- **Phase 4 (dedup)**: `frozenset((catalog_id, source_id))` across the outer anchor loop collapses duplicate hypotheses discovered from different starting anchors.
+- Replaces the path-dependent greedy with pairwise-score gate + hard 10-cap. "Best N" is now the forward-greedy + swap-refined solution — still local-search, but converged locally and insensitive to candidate ordering.
+
+**4. Config defaults + validator (lines ~274-322)**:
+- `max_n_way_match`: default **10 → 100**; validator range **2-20 → 2-200**. 200 matches the `_FACTORIAL_CACHE` size at line 62 (already sized for n=200 from prior work).
+- Added `candidates_per_catalog` (default 3, validated 1-20): top-k harvested per other catalog per anchor.
+- Added `hypothesis_swap_max_iterations` (default 5, validated 0-50): swap refinement pass cap; 0 disables swap phase.
+- Removed `min_B_pos_improvement` (was 1.1× gate) — the arbitrary threshold is replaced by "strictly positive log(B_pos) delta", which is scale-free and unit-correct.
+- Startup display in `print_configuration_summary` updated to show new keys.
+
+### Changes to `config.yaml`
+- `max_n_way_match: 10` → `max_n_way_match: 100` with updated comment noting natural termination
+- Removed `min_B_pos_improvement: 1.1`
+- Added `candidates_per_catalog: 3` (smart-selection Phase 1 width)
+- Added `hypothesis_swap_max_iterations: 5` (Phase 3 cap; 0 disables swap phase)
+
+### Scientific justification
+The missing `w_0/w_n` prefactor is what distinguishes the Budavári-Szalay framework from a crude "how close are they in sigma units" heuristic. Without it, a 3-catalog Gaia-precision match (σ=0.01", χ²≈0, ∏w = 1e12) gets the same ranking as a 3-catalog all-imprecise match (σ=1.0", χ²≈0, ∏w = 1e4), and the greedy loop cannot tell which n-way extension is more evidence-rich. Log space is not optional at n=100+: √[det Σ/∏det V] grows as ~(σ_geo/σ_eff)^n which hits float64 overflow around n≈30 for tight-σ tight-separation cases.
+
+### Verification
+Dedicated unit test: `calculate_log_B_pos` vs `calculate_pineau_position_likelihood` on 3-source case → max relative error 1.69e-9.
+
+S82 regression (`echo "y" | python lyra_main.py config.yaml`):
+- 62,884 spatial groups (unchanged)
+- 73,354 matches (vs 73,147 baseline, **+207 recovered**) — new matches are tight-σ cases previously rejected by the hard cap + 1.1× gate
+- 278,478 total objects
+- Quality tiers: SECURE=43,410 / RELIABLE=13,619 / POSSIBLE=16,325 / UNSURE=5,298
+- Runtime 1m42s (comparable to 1m45s baseline)
+- No errors, no warnings
+
+---
+
 ## 2026-04-02 - Memory optimization: Serialize shared dicts to disk + binary accumulator temp files
 
 ### Problem

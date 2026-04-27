@@ -80,6 +80,10 @@ random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)
 n_cpus: 4                                  # Number of CPU cores
 healpix_nside: 512                         # HEALPix resolution
 
+# Memory + chunking (tune for 100+ catalog runs on large servers)
+matching_chunk_size: 20000                 # Spatial groups processed per chunk; lower = less RAM, slightly more I/O overhead
+memory_guard_gb: 20.0                      # Worker pause threshold — pauses gracefully if available RAM drops below this (Linux only; no-op on macOS)
+
 # Output settings
 output_dir: results/
 save_diagnostics: true
@@ -100,9 +104,6 @@ hypothesis_exhaustive_threshold: 20        # Switch to K-NN for groups >20 sourc
 hypothesis_quality_percentile: 50          # Keep top 50% quality hypotheses
 knn_k: 10                                  # K-nearest neighbors
 
-# Performance optimization
-separation_matrix_threshold: 500           # Pre-compute matrix for groups <500 sources
-
 # Safety limits
 max_hypotheses_per_group: 100000           # Maximum hypotheses per spatial group
 
@@ -113,18 +114,24 @@ max_hypotheses_per_group: 100000           # Maximum hypotheses per spatial grou
 # For >6 catalogs: use smart selection with hierarchical matching
 smart_catalog_selection_threshold: 6
 
-# Maximum catalogs per hypothesis
-# Hierarchical matching will stop adding catalogs when this is reached
-max_n_way_match: 10
+# Maximum catalogs per hypothesis (safety ceiling, validator allows 2-200)
+# Phase 2 of smart-selection terminates naturally when adding a source no longer
+# raises log(B_pos); this cap only bites when 100+ real counterparts actually exist.
+max_n_way_match: 100
 
-# Adaptive k based on anchor position error
-knn_k_hypothesis_min: 4                    # K for precise sources (sigma <= 2")
-knn_k_hypothesis_max: 6                    # K for imprecise sources (sigma > 2")
-adaptive_k_sigma_threshold: 2.0            # Boundary in arcseconds
+# Smart-selection rewrite (2026-04-20): top-k candidates harvested per other
+# catalog per anchor. Higher values widen the search, cost scales linearly.
+candidates_per_catalog: 5
 
-# Hierarchical matching: minimum B_pos improvement to add a catalog
-# 1.1 = 10% improvement required, 1.0 = always add if B_pos > 0
-min_B_pos_improvement: 1.1
+# Maximum swap-refinement passes over each hypothesis. Loop exits early when
+# no swap improves. 0 disables the swap phase.
+hypothesis_swap_max_iterations: 5
+
+# Emit every forward-greedy prefix as a candidate hypothesis. Surfaces tight
+# sub-clusters that would otherwise be absorbed into looser terminal bundles
+# and orphaned when the bundle loses greedy on a shared source.
+# Set to false for bit-exact reproducibility with pre-2026-04-25 output.
+emit_intermediate_hypotheses: true
 
 # Reproducibility
 random_seed: 42
