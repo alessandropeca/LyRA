@@ -52,18 +52,64 @@ catalog_averaging_weights: [0.5, 1.0, 0.75]
 
 # ========== MATCHING THRESHOLDS ==========
 
-# Posterior probability threshold (recommended for crowded fields)
+# Legacy single-knob threshold (backwards compatibility).
+# When the three semantic keys below are absent, they fall back to this value.
+# Existing configs with only this key keep their current behavior unchanged.
 posterior_probability_threshold: !!float 1e-50
 
-# Exact coordinate match override: force B_total=1e10 when two sources share
-# machine-precision identical coordinates (max_sep < 1e-10 arcsec). Bypasses
-# the density prior for shared-astrometry duplicates where the statistical
-# independence assumption breaks down. Only fires when B_total is already > 0.
-exact_coordinate_match_override: true
-exact_coordinate_match_override_radius: 0.001    # arcsec (1 mas); sources closer than this are guaranteed B_total >= 1e10
+# Three semantic threshold keys (split 2026-05-03). Each controls a different
+# gate that tests a different metric — coupling them at one number forces a
+# wrong tradeoff in at least one direction. Comment any key out to inherit the
+# posterior_probability_threshold fallback.
+#
+# acceptance_threshold (Gate 3, Phase 3): filters match_probability
+#   (= B_total/(B_total+1), group-independent). Hypotheses whose B_total is too
+#   small to constitute a real match get dropped from the unified catalog.
+# acceptance_threshold: !!float 1e-50
+#
+# unsure_threshold (Gate 2, close_call_set): filters group-normalized
+#   posterior_probability. Hypotheses with low posterior contribute their
+#   sources to close_call_set; unmatched sources in close_call_set are flagged
+#   as UNSURE-tier in the output.
+# unsure_threshold: !!float 1e-50
+#
+# photo_skip_threshold (Gate 1, B_phot early-exit): filters posterior_pos_only
+#   (group-independent, position-only). When position posterior is already deep
+#   below any plausible match, photometric likelihood is skipped — speed lever.
+# photo_skip_threshold: !!float 1e-50
 
-# Legacy Bayes factor threshold (used for early exit optimization)
-min_bayes_factor_threshold: !!float 1e-30         # Very low to account for crowded field priors
+# Exact coordinate match override (2026-04-27 design): apply a B_total floor
+# of 1e3 to hypotheses whose pairwise max_separation is below the override
+# radius AND that are the top-natural-B_total hypothesis for every source they
+# contain (per-source local-maximum gate). Bypasses the density prior for
+# shared-astrometry duplicates where the statistical independence assumption
+# breaks down. The 1e3 floor ensures match_probability ≈ 0.999 (well above the
+# post-hoc filter threshold) without elevating the hypothesis above legitimate
+# larger merges in greedy ranking — the per-source gate handles correctness;
+# the floor only ensures the post-hoc filter passes.
+exact_coordinate_match_override: true
+exact_coordinate_match_override_radius: 0.001    # arcsec (1 mas); sources closer than this trigger the local-max-gated 1e3 floor
+
+# B_pos early-exit threshold. Hypotheses whose position B_pos falls below this
+# value are dropped before the rest of the pipeline (lambda computation, photo
+# LR matrix lookup, final odds calculation, parquet write, greedy sort).
+#
+# A 2026-05-03 attempt to lower this 1e-30 → 1e-280 (per a production
+# diagnostic suggesting it would catch the chi²-blown noise floor) was REVERTED:
+# lowering the threshold makes the gate MORE PERMISSIVE (drops fewer hypotheses),
+# the wrong direction for speed.
+#
+# A 2026-05-05 attempt to raise this 1e-30 → 1e-15 (per astro recommendation
+# that legitimate matches have B_pos ≥ 1e+25) was REVERTED after S82 regression
+# showed -2,294 matches (3.1% loss, well outside noise envelope). Root cause:
+# astro's "B_pos ≥ 1e+25" estimate assumed σ ~ 0.1″, but heterogeneous σ
+# catalogs (e.g., X-ray with σ=15″) yield much smaller B_pos for legitimate
+# borderline matches. For n=2 with σ=15″, chi²~120 gives B_pos ~ 10⁻¹⁸ — the
+# raised threshold killed these legitimate X-ray match candidates.
+# Lesson: B_pos floor depends strongly on the WORST-σ catalog in the pair, not
+# the typical Gaia-precision case. Future tuning needs per-catalog-pair
+# analysis or a much smaller jump (e.g., 1e-30 → 1e-25).
+min_bayes_factor_threshold: !!float 1e-30
 
 # ========== MATCHING PARAMETERS ==========
 
@@ -77,12 +123,12 @@ random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)
 
 # ========== PROCESSING PARAMETERS ==========
 
-n_cpus: 4                                  # Number of CPU cores
-healpix_nside: 512                         # HEALPix resolution
+n_cpus: 32                                 # Number of CPU cores (production server has 32; was 4 in dev)
+healpix_nside: 256                         # HEALPix resolution (256 = ~13.7' pixels; balances group size vs neighbor count for 109-catalog AGN-DB)
 
 # Memory + chunking (tune for 100+ catalog runs on large servers)
 matching_chunk_size: 20000                 # Spatial groups processed per chunk; lower = less RAM, slightly more I/O overhead
-memory_guard_gb: 20.0                      # Worker pause threshold — pauses gracefully if available RAM drops below this (Linux only; no-op on macOS)
+memory_guard_gb: 50.0                      # Worker pause threshold — pauses gracefully if available RAM drops below this (Linux only; no-op on macOS)
 
 # Output settings
 output_dir: results/
@@ -97,8 +143,12 @@ id_columns: [null, null, null]             # Column name per catalog (null = use
 
 # ========== HYPOTHESIS GENERATION ==========
 
-# Threshold for strategy selection
-hypothesis_exhaustive_threshold: 20        # Switch to K-NN for groups >20 sources
+# Threshold for strategy selection. Lowered 2026-05-05 from 20 → 15 to route
+# more groups through smart-selection instead of capped exhaustive. Capped
+# exhaustive uses FIFO truncation (line 1898) which silently drops high-n
+# hypotheses; smart-selection uses log_B_pos-sorted cap. For 100+ catalogs,
+# smart-selection is strictly better than capped exhaustive in this size range.
+hypothesis_exhaustive_threshold: 15        # Switch to smart-selection for groups >15 sources
 
 # Position-based pruning parameters
 hypothesis_quality_percentile: 50          # Keep top 50% quality hypotheses
@@ -121,17 +171,86 @@ max_n_way_match: 100
 
 # Smart-selection rewrite (2026-04-20): top-k candidates harvested per other
 # catalog per anchor. Higher values widen the search, cost scales linearly.
-candidates_per_catalog: 5
+# Widened 2026-05-05 from 5 → 7 (validated by astrophysics-validator): chord
+# distance does NOT respect σ-weighted matching probability — a tight-σ
+# counterpart at chord rank 6-7 can have higher log(B_pos) than a loose-σ
+# source at rank 2. Critical for heterogeneous σ catalogs (e.g., Gaia + WISE +
+# photographic plates).
+candidates_per_catalog: 10
 
 # Maximum swap-refinement passes over each hypothesis. Loop exits early when
 # no swap improves. 0 disables the swap phase.
-hypothesis_swap_max_iterations: 5
+# Lowered 2026-05-05 from 5 → 3 (validated by both agents): iterations 1-2
+# capture >80% of recoverable improvement (greedy descent), iter 3+ catches
+# rare cycles. Tournament normalizes posteriors correctly even without full
+# convergence (Pineau §3.4 — global B_pos optimum not required). Cuts ~40% of
+# Phase 3 cost on monster groups.
+hypothesis_swap_max_iterations: 3
 
 # Emit every forward-greedy prefix as a candidate hypothesis. Surfaces tight
 # sub-clusters that would otherwise be absorbed into looser terminal bundles
 # and orphaned when the bundle loses greedy on a shared source.
 # Set to false for bit-exact reproducibility with pre-2026-04-25 output.
 emit_intermediate_hypotheses: true
+
+# ========== ASTROMETRIC COINCIDENCE REATTACH (POST-GREEDY) ==========
+#
+# Domain-knowledge override for asymmetric tight+loose orphans. The Pineau
+# framework correctly punishes asymmetric loose-σ pairs (e.g. 3LAC at σ=5′
+# paired with a Gaia bundle at σ=0.01″) — the position-likelihood prefactor is
+# dominated by the worst σ, so the orphan-included hypothesis loses to the
+# tight-bundle hypothesis without it. Greedy correctly picks the tight bundle;
+# the loose orphan ends up unmatched.
+#
+# However, the empirical chance probability of two unrelated sources at
+# sub-resolution separation is vanishingly small at any realistic catalog
+# density (~10⁻⁶ per source at AGN-DB density for sep < 0.01″) — this is
+# evidence the marginal density prior λ doesn't capture. After greedy
+# completes, this phase walks unmatched sources and attaches each one whose
+# closest cross-catalog neighbor in a winning hypothesis falls within the
+# acceptance criteria.
+#
+# Two-zone acceptance:
+#   - sep < strict_threshold:   attach if exactly one winning hypothesis has a
+#                               cross-catalog neighbor (single-winner uniqueness
+#                               rule). No σ requirement — at sub-0.01″, chance
+#                               coincidence is essentially zero regardless of σ.
+#   - strict ≤ sep < relaxed:   same single-winner rule AND require σ-asymmetry
+#                               (max σ ≥ relaxed_sigma_asymmetry × min σ) — only
+#                               fires when the framework's penalty was misplaced
+#                               due to one large σ, not for symmetric tight pairs.
+#   - sep ≥ relaxed:            never attach (chance probability too high).
+#
+# Output: attached sources appear in the match's `sources` list AND the match
+# gets a `astrometric_coincidence_attached_sources` field listing their IDs.
+# `n_catalogs` and `quality_tier` are NOT recomputed — the framework's posterior
+# evidence is preserved as-is; the attach is post-hoc domain knowledge, not new
+# Bayesian evidence.
+#
+# Default: OFF (preserves existing behavior). Enable per-run as needed.
+astrometric_coincidence_reattach: true
+astrometric_coincidence_relaxed_threshold: 0.1           # arcsec — outer search cutoff (hard ceiling per astro)
+astrometric_coincidence_mahalanobis_threshold: 1.5       # decision rule: accept if d = sep / √(σ_a² + σ_b²) < this
+                                                          # 1.5 = Rayleigh ~67% (≈1σ in 2-D coverage; conservative)
+                                                          # Other useful values: 2.0 (Rayleigh 86.5%), 2.45 (≈95%/2σ-equivalent)
+
+# Deprecated 2026-05-09 (warn-and-ignore if set):
+#   astrometric_coincidence_strict_threshold       — replaced by single Mahalanobis test across full 0-relaxed range
+#   astrometric_coincidence_relaxed_sigma_asymmetry — replaced by Mahalanobis decision rule
+
+# Small-match consolidation (added 2026-05-08): Pass 1 of reattach.
+# Matches with n_catalogs ≤ this value are consumed into larger winning matches
+# when sub-resolution coincidence criteria are met (same two-zone logic as
+# orphan attach). Targets bucket B in the user's audit: tournament-correct
+# split bundles that are physically the same source at <0.1″ inter-survey
+# offsets (e.g., 3LAC_highlat + 3LAC_table7 at 0.05″ from a 4-way Gaia bundle).
+# Side-effect: consumption removes "transient candidates" near orphans so the
+# orphan-attach pass's single-winner uniqueness rule succeeds more often
+# (bucket A1 side-effect).
+# Provenance: consumed match's evidence (n_way, B_total, posterior, source_ids)
+# recorded in `consumed_subhypothesis_evidence` column.
+# Set to 0 to disable Pass 1 entirely.
+astrometric_coincidence_consolidate_max_n_cats: 2        # k for small-match consolidation
 
 # Reproducibility
 random_seed: 42

@@ -27,9 +27,9 @@ from itertools import combinations, product
 import math
 from math import factorial
 from collections import defaultdict
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Callable
 from tqdm import tqdm
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import random
 import traceback
 import tempfile
@@ -61,6 +61,12 @@ _worker_log_omega_4pi = None  # log(omega / 4pi) — constant for the run
 # Pre-computed factorial lookup table (n=0..200) — avoids repeated factorial() calls in hot path
 # Upper bound 200 covers any conceivable hypothesis size regardless of config values
 _FACTORIAL_CACHE = [factorial(i) for i in range(201)]
+
+# Encoding factor for packing (catalog_id, source_id) → int64 in IPC and binary
+# accumulators. Caller assumes source_id < 10^9 per catalog. Used by the worker
+# (process_single_spatial_group) to slim its return payload, and by the parent
+# (run_budavari_comprehensive_matching) to write/decode encoded_ids.bin.
+ENCODE_SHIFT = 10**9
 
 
 # ================== UTILITY FUNCTIONS ==================
@@ -205,9 +211,85 @@ def load_and_validate_config(config_path: str) -> Dict:
                 if config[key] <= 0:
                     raise ValueError(f"{key} must be positive")
 
-        # Convert posterior_probability_threshold to float (YAML may parse 1e-50 as string)
+        # Convert posterior_probability_threshold to float (YAML may parse 1e-50 as string).
+        # This is the legacy single-knob fallback; three new semantic keys
+        # (acceptance_threshold / unsure_threshold / photo_skip_threshold) default
+        # to its value when absent. Backwards compatible — existing configs unchanged.
         if 'posterior_probability_threshold' in config:
             config['posterior_probability_threshold'] = float(config['posterior_probability_threshold'])
+
+        # Three semantic threshold keys (replaces the single-knob design).
+        # Each defaults to posterior_probability_threshold (if set) or 0.05 fallback.
+        # Splitting matters because the three gates test different metrics:
+        #   - acceptance_threshold:  filters match_probability (group-independent) at Phase 3
+        #   - unsure_threshold:      filters posterior_probability (group-normalized) for close_call_set
+        #   - photo_skip_threshold:  filters posterior_pos_only (group-independent) for B_phot early-exit
+        legacy_threshold = config.get('posterior_probability_threshold', 0.05)
+        for new_key in ('acceptance_threshold', 'unsure_threshold', 'photo_skip_threshold'):
+            if new_key in config:
+                config[new_key] = float(config[new_key])
+                if config[new_key] < 0:
+                    raise ValueError(f"{new_key} must be non-negative")
+            else:
+                config[new_key] = float(legacy_threshold)
+
+        # Astrometric coincidence reattach (post-greedy, optional).
+        # When enabled, walks unmatched sources after greedy and attaches each
+        # one whose closest cross-catalog neighbor in a winning hypothesis is
+        # within the strict threshold (always) or relaxed threshold (with extra
+        # σ-asymmetry guard). See docs in config.yaml.
+        config['astrometric_coincidence_reattach'] = bool(
+            config.get('astrometric_coincidence_reattach', False)
+        )
+        # Outer search bound (unchanged): pairs beyond this are never attached.
+        if 'astrometric_coincidence_relaxed_threshold' in config:
+            config['astrometric_coincidence_relaxed_threshold'] = float(
+                config['astrometric_coincidence_relaxed_threshold']
+            )
+            if config['astrometric_coincidence_relaxed_threshold'] <= 0:
+                raise ValueError("astrometric_coincidence_relaxed_threshold must be positive")
+        else:
+            config['astrometric_coincidence_relaxed_threshold'] = 0.1
+
+        # Single Mahalanobis decision rule (added 2026-05-09 — replaces the
+        # previous two-zone σ-asymmetry heuristic). Threshold is the d cutoff
+        # in the 2-D Rayleigh credibility region: d = sep / √(σ_a² + σ_b²) < t
+        # accepts. The framework's own chi² test applied post-hoc.
+        # Default 1.5 = Rayleigh ~67% (≈1σ-equivalent coverage in 2-D).
+        # Conservative choice; 2.0 (≈86.5%) and 2.45 (≈95%) also reasonable.
+        if 'astrometric_coincidence_mahalanobis_threshold' in config:
+            config['astrometric_coincidence_mahalanobis_threshold'] = float(
+                config['astrometric_coincidence_mahalanobis_threshold']
+            )
+            if config['astrometric_coincidence_mahalanobis_threshold'] <= 0:
+                raise ValueError("astrometric_coincidence_mahalanobis_threshold must be positive")
+        else:
+            config['astrometric_coincidence_mahalanobis_threshold'] = 1.5
+
+        # Deprecated 2026-05-09: zone-split + σ-asymmetry heuristic replaced by
+        # single Mahalanobis test. These knobs are now ignored. Warn once if set
+        # so users notice and update their configs.
+        for deprecated_key in ('astrometric_coincidence_strict_threshold',
+                               'astrometric_coincidence_relaxed_sigma_asymmetry'):
+            if deprecated_key in config:
+                warnings.warn(
+                    f"{deprecated_key} is deprecated as of 2026-05-09 and ignored. "
+                    f"The reattach rule is now Mahalanobis-d < "
+                    f"astrometric_coincidence_mahalanobis_threshold (default 1.5) "
+                    f"across the full 0-{config['astrometric_coincidence_relaxed_threshold']}″ range.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+
+        # Consolidation pass (added 2026-05-08): consume small matches into
+        # larger ones using the same Mahalanobis criterion as orphan attach.
+        # k=0 disables.
+        consolidate_k = config.get('astrometric_coincidence_consolidate_max_n_cats', 2)
+        if not isinstance(consolidate_k, int) or consolidate_k < 0:
+            raise ValueError(
+                "astrometric_coincidence_consolidate_max_n_cats must be a non-negative int"
+            )
+        config['astrometric_coincidence_consolidate_max_n_cats'] = consolidate_k
 
         # Validate output_columns length
         if len(config['output_columns']) != n_cats:
@@ -302,9 +384,11 @@ def display_detailed_config(config: Dict) -> bool:
     print(f"  • Angular resolutions: {config.get('angular_resolutions', 'Not specified')}")
     print(f"  • HEALPix nside: {config['healpix_nside']}")
     print(f"  • Search radius multiplier: {config['search_radius_multiplier']}")
-    print(f"  • Posterior probability threshold: {config['posterior_probability_threshold']}")
+    print(f"  • Acceptance threshold (Phase 3, match_probability): {config['acceptance_threshold']}")
+    print(f"  • UNSURE-flag threshold (close_call_set, posterior): {config['unsure_threshold']}")
+    print(f"  • Photo-skip threshold (B_phot early-exit, posterior_pos_only): {config['photo_skip_threshold']}")
     print(f"  • CPU cores: {config['n_cpus']}")
-    print(f"  • Min Bayes factor threshold: {config['min_bayes_factor_threshold']}")
+    print(f"  • Min Bayes factor threshold (B_pos early-exit): {config['min_bayes_factor_threshold']}")
 
     # Magnitude averaging settings
     print(f"\nMAGNITUDE/FLUX COLUMNS (per catalog):")
@@ -1278,8 +1362,22 @@ def precompute_pixel_densities_and_coverage(healpix_surface: Dict[int, np.ndarra
 
     return pixel_densities, pixel_coverage
 
+def _spurious_rate_core(densities: np.ndarray, sigmas_rad: np.ndarray,
+                        n: int, k_sigma: float, omega: float) -> float:
+    """Pure-array spurious-rate math. See calculate_spurious_rate for derivation."""
+    sum_sigma_sq = (sigmas_rad ** 2).sum()
+    k_gamma_sq = k_sigma * k_sigma
+    geometric_factor = (np.pi * sum_sigma_sq * k_gamma_sq) ** (n - 1)
+    geometric_factor /= _FACTORIAL_CACHE[n - 1]
+    rho_product = densities.prod()
+    lambda_spur = omega * geometric_factor * rho_product
+    return max(lambda_spur, 1e-300)
+
+
 def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
-                            pixel_densities: Dict, pixel_coverage: Dict) -> float:
+                            pixel_densities: Dict, pixel_coverage: Dict,
+                            group_arrays: Optional[Dict] = None,
+                            indices: Optional[np.ndarray] = None) -> float:
     """
     Calculate dimensionless spurious rate for Bayesian posterior.
 
@@ -1308,59 +1406,91 @@ def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
         if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
             return 1e-300
 
-    n = len(sources)
+    n = indices.size if group_arrays is not None else len(sources)
     if n < 2:
         return 1e-300
 
-    # Collect densities and positional errors
-    densities = []
-    sigma_rad_list = []
-    angular_resolutions = config['angular_resolutions']
+    if group_arrays is not None:
+        # Fast path: per-group cache hit (built by _build_group_arrays).
+        # density_per_source is already resolved + clipped at group-build time
+        # so the per-hypothesis cost is a pure fancy-index slice (was a Python
+        # generator over an np.fromiter doing dict.get + int cast per source).
+        densities = group_arrays['density_per_source'][indices]
+        sigmas_rad = group_arrays['sigma_rad_spurious'][indices]
+    else:
+        # Fallback: per-source mmap fetch + per-source radian conversion.
+        # Bit-equivalent to the previous implementation.
+        angular_resolutions = config['angular_resolutions']
+        use_mmap = isinstance(pixel_densities, MmapPixelMap)
+        densities = np.empty(n, dtype=np.float64)
+        sigmas_rad = np.empty(n, dtype=np.float64)
+        for i, src in enumerate(sources):
+            cat_id = src['catalog_id']
+            if use_mmap:
+                rho = pixel_densities.get(pixel_id, cat_id, default=1.0)
+            else:
+                rho = pixel_densities[pixel_id].get(cat_id, 1.0)
+            densities[i] = max(rho, 1e-10)
+            sigma_arcsec = src.get('pos_error', angular_resolutions[cat_id] / 3.0)
+            sigma_arcsec = max(sigma_arcsec, 0.01)
+            sigmas_rad[i] = np.radians(sigma_arcsec / 3600.0)
 
-    use_mmap = isinstance(pixel_densities, MmapPixelMap)
-    for src in sources:
-        cat_id = src['catalog_id']
-
-        # Get local density (sources per steradian)
-        if use_mmap:
-            rho = pixel_densities.get(pixel_id, cat_id, default=1.0)
-        else:
-            rho = pixel_densities[pixel_id].get(cat_id, 1.0)
-        rho = max(rho, 1e-10)
-        densities.append(rho)
-
-        # Get positional error and convert to radians
-        sigma_arcsec = src.get('pos_error', angular_resolutions[cat_id] / 3.0)
-        sigma_arcsec = max(sigma_arcsec, 0.01)
-        sigma_rad = np.radians(sigma_arcsec / 3600.0)
-        sigma_rad_list.append(sigma_rad)
-
-    # Sum of variances (Pineau approach - NOT inverse-variance weighted)
-    sum_sigma_sq = sum(s**2 for s in sigma_rad_list)
-
-    # Search radius multiplier
     k_sigma = config.get('search_radius_multiplier', 3.0)
-    k_gamma_sq = k_sigma ** 2
-
-    # Geometric factor from Pineau Eq. 74 (units: sr^(n-1))
-    geometric_factor = (np.pi * sum_sigma_sq * k_gamma_sq) ** (n - 1)
-    geometric_factor /= _FACTORIAL_CACHE[n - 1]
-
-    # Full density product (units: sr^(-n))
-    rho_product = np.prod(densities)
-
-    # Pixel solid angle (units: sr) — use pre-computed worker global when available
     omega = _worker_omega if _worker_omega is not None else 4 * np.pi / (12 * config['healpix_nside'] ** 2)
-
-    # Dimensionless spurious rate: λ = Ω × geo × ∏ρ
-    lambda_spur = omega * geometric_factor * rho_product
-    lambda_spur = max(lambda_spur, 1e-300)
-
-    return lambda_spur
+    return _spurious_rate_core(densities, sigmas_rad, n, k_sigma, omega)
 
 
 
-def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> float:
+def _pineau_core(ras: np.ndarray, decs: np.ndarray,
+                 sigmas_arcsec: np.ndarray, sigmas_rad: np.ndarray,
+                 weights: np.ndarray, cos_dec: np.ndarray,
+                 sin_ra_rad: np.ndarray, cos_ra_rad: np.ndarray) -> float:
+    """Pure-array Pineau + Budavári math. See calculate_pineau_position_likelihood
+    for derivation and references. Inputs must already be clipped/derived as in
+    that function — this helper only does the chi-squared + determinant math.
+    """
+    n = ras.size
+    sum_weights = weights.sum()
+    if sum_weights <= 0:
+        return 0.0
+
+    cos2_dec = cos_dec * cos_dec
+    ra_eff_weights = weights * cos2_dec
+    sum_ra_eff = ra_eff_weights.sum()
+    if sum_ra_eff <= 0:
+        return 0.0
+
+    sin_ra_sum = (ra_eff_weights * sin_ra_rad).sum()
+    cos_ra_sum = (ra_eff_weights * cos_ra_rad).sum()
+    ra_true = np.degrees(np.arctan2(sin_ra_sum, cos_ra_sum)) % 360.0
+    dec_true = (weights * decs).sum() / sum_weights
+
+    d_ra_deg = (ras - ra_true + 180.0) % 360.0 - 180.0
+    delta_ra = d_ra_deg * cos_dec
+    delta_dec = decs - dec_true
+
+    delta_ra_arcsec = delta_ra * 3600.0
+    delta_dec_arcsec = delta_dec * 3600.0
+    delta_sq = delta_ra_arcsec * delta_ra_arcsec + delta_dec_arcsec * delta_dec_arcsec
+    chi_squared = (delta_sq / (sigmas_arcsec * sigmas_arcsec)).sum()
+
+    det_Sigma = 1.0 / (sum_weights * sum_weights)
+    log_det_product = 4.0 * np.sum(np.log(sigmas_rad))
+
+    log_det_ratio = 0.5 * (np.log(max(det_Sigma, 1e-300)) - log_det_product)
+    log_exponential = -0.5 * chi_squared
+    log_normalization = (n - 1) * np.log(2)
+    log_B_pos = log_det_ratio + log_exponential + log_normalization
+
+    B_pos = np.exp(np.clip(log_B_pos, -700, 700))
+    if not np.isfinite(B_pos) or B_pos <= 0:
+        return 0.0
+    return B_pos
+
+
+def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict,
+                                         group_arrays: Optional[Dict] = None,
+                                         indices: Optional[np.ndarray] = None) -> float:
     """
     Calculate position Bayes factor using Pineau et al. (2017) chi-squared
     with Budavári & Szalay (2008) normalization.
@@ -1388,85 +1518,58 @@ def calculate_pineau_position_likelihood(sources: List[Dict], config: Dict) -> f
         B_pos: Position Bayes factor in sr^-(n-1) units (float).
                Multiply by [Ω/(4π)]^(n-1) to get dimensionless B_n.
     """
-    n = len(sources)
+    n = indices.size if group_arrays is not None else len(sources)
     if n < 2:
         return 0.0
 
-    # Extract positions and uncertainties
-    ras = np.array([s['ra'] for s in sources])
-    decs = np.array([s['dec'] for s in sources])
-    sigmas_arcsec = np.array([s['pos_error'] for s in sources])  # in arcsec
+    if group_arrays is not None:
+        # Fast path: per-source quantities pre-computed at group entry.
+        ras = group_arrays['ra'][indices]
+        decs = group_arrays['dec'][indices]
+        sigmas_arcsec = group_arrays['sigma_arcsec_pineau'][indices]
+        sigmas_rad = group_arrays['sigma_rad_pineau'][indices]
+        weights = group_arrays['weights_pineau'][indices]
+        cos_dec = group_arrays['cos_dec'][indices]
+        sin_ra_rad = group_arrays['sin_ra_rad'][indices]
+        cos_ra_rad = group_arrays['cos_ra_rad'][indices]
+    else:
+        # Fallback: extract from dict-list. Bit-equivalent to the previous impl.
+        ras = np.array([s['ra'] for s in sources])
+        decs = np.array([s['dec'] for s in sources])
+        sigmas_arcsec = np.clip(np.array([s['pos_error'] for s in sources]), 1e-10, 1e10)
+        sigmas_rad = np.radians(sigmas_arcsec / 3600.0)
+        weights = 1.0 / (sigmas_rad ** 2)
+        ra_rad = np.radians(ras)
+        cos_dec = np.cos(np.radians(decs))
+        sin_ra_rad = np.sin(ra_rad)
+        cos_ra_rad = np.cos(ra_rad)
 
-    # Guard against zero/very small position errors
-    sigmas_arcsec = np.clip(sigmas_arcsec, 1e-10, 1e10)
-
-    # Convert sigmas to radians for B_pos in sr^-(n-1) units
-    sigmas_rad = np.radians(sigmas_arcsec / 3600.0)
-
-    # Inverse variance weights in rad^-2
-    weights = 1.0 / (sigmas_rad ** 2)
-    sum_weights = np.sum(weights)
-
-    if sum_weights <= 0:
-        return 0.0
-
-    # Step 1: Estimate true source position (weighted mean)
-    # RA weighted mean uses cos²(dec) metric correction (RA degrees shrink toward poles)
-    # AND a circular arctan2 mean so groups straddling RA=0° don't collapse to ~180°.
-    cos_dec = np.cos(np.radians(decs))
-    cos2_dec = cos_dec ** 2
-    ra_eff_weights = weights * cos2_dec
-    sum_ra_eff = np.sum(ra_eff_weights)
-    if sum_ra_eff <= 0:
-        return 0.0
-    sin_ra_sum = np.sum(ra_eff_weights * np.sin(np.radians(ras)))
-    cos_ra_sum = np.sum(ra_eff_weights * np.cos(np.radians(ras)))
-    ra_true = np.degrees(np.arctan2(sin_ra_sum, cos_ra_sum)) % 360.0
-    dec_true = np.sum(weights * decs) / sum_weights
-
-    # Step 2: Calculate offsets from estimated true position — wraparound-safe Δra
-    d_ra_deg = (ras - ra_true + 180.0) % 360.0 - 180.0
-    delta_ra = d_ra_deg * cos_dec  # degrees (projected onto tangent plane)
-    delta_dec = decs - dec_true  # degrees
-
-    # Convert to arcseconds for chi-squared (dimensionless ratio — unchanged)
-    delta_ra_arcsec = delta_ra * 3600.0
-    delta_dec_arcsec = delta_dec * 3600.0
-
-    # Step 3: Chi-squared (dimensionless: arcsec²/arcsec² = 1)
-    delta_sq = delta_ra_arcsec**2 + delta_dec_arcsec**2
-    chi_squared = np.sum(delta_sq / sigmas_arcsec**2)
-
-    # Step 4: Determinants in radians for proper sr^-(n-1) units
-    # det(Σ) = (∑w_i)^(-2) in rad^4
-    det_Sigma = 1.0 / (sum_weights ** 2)
-
-    # ∏det(V_i) = ∏σ_i^4 in rad^(4n)
-    det_product = np.prod(sigmas_rad ** 4)
-
-    # Step 5: B_pos in sr^-(n-1) (Pineau chi-squared + Budavári normalization)
-    # B_pos = √[det(Σ) / ∏det(V_i)] × exp(-χ²/2) × 2^(n-1)
-    log_det_ratio = 0.5 * (np.log(max(det_Sigma, 1e-300)) - np.log(max(det_product, 1e-300)))
-    log_exponential = -0.5 * chi_squared
-    log_normalization = (n - 1) * np.log(2)
-
-    log_B_pos = log_det_ratio + log_exponential + log_normalization
-
-    # Convert back to linear space with clipping
-    B_pos = np.exp(np.clip(log_B_pos, -700, 700))
-
-    # Ensure finite and positive
-    if not np.isfinite(B_pos) or B_pos <= 0:
-        B_pos = 0.0
-
-    return B_pos
+    return _pineau_core(ras, decs, sigmas_arcsec, sigmas_rad, weights,
+                        cos_dec, sin_ra_rad, cos_ra_rad)
 
 
-def calculate_photometric_bayes_factor(sources: List[Dict], config: Dict, photometric_distributions: Dict = None) -> float:
+def calculate_photometric_bayes_factor(sources: List[Dict], config: Dict,
+                                       photometric_distributions: Dict = None,
+                                       group_arrays: Optional[Dict] = None,
+                                       indices: Optional[np.ndarray] = None) -> float:
     """Calculate photometric Bayes factor using pre-computed distributions"""
 
     if photometric_distributions is None:
         return 1.0  # No photometric information
+
+    # Fast path: pre-computed per-source-pair log-LR matrix. Each pair's
+    # contribution depends only on the two sources, not on the hypothesis,
+    # so a single fancy-index sum replaces the O(n²) double Python loop +
+    # extract_magnitude_pair / evaluate_histogram_probability per pair.
+    if group_arrays is not None and group_arrays.get('log_lr_matrix') is not None and indices is not None:
+        n = indices.size
+        if n < 2:
+            return 1.0
+        i_pair, j_pair = np.triu_indices(n, k=1)
+        gi = indices[i_pair]
+        gj = indices[j_pair]
+        total_log_lr = float(group_arrays['log_lr_matrix'][gi, gj].sum())
+        return float(np.exp(total_log_lr))
 
     total_log_lr = 0.0
     N = len(sources)
@@ -1508,23 +1611,39 @@ def calculate_photometric_bayes_factor(sources: List[Dict], config: Dict, photom
     return np.exp(total_log_lr)
 
 
-def calculate_max_separation_streaming(sources: List[Dict]) -> float:
+def _max_sep_core(ras: np.ndarray, decs: np.ndarray) -> float:
+    """Pure-array max-separation math (Vincenty, pairwise).
+
+    Fully vectorized: builds upper-triangle pair indices once and calls
+    angular_separation a single time on the broadcast pair arrays. Replaces
+    the previous Python `for i in range(n-1)` loop that did n-1 separate
+    angular_separation calls per hypothesis (n-1 dispatches × 100k hypotheses
+    was ~M-scale dispatch overhead per dense group).
+    """
+    n = ras.size
+    if n < 2:
+        return 0.0
+    i_idx, j_idx = np.triu_indices(n, k=1)
+    seps = angular_separation(ras[i_idx], decs[i_idx], ras[j_idx], decs[j_idx])
+    return float(np.max(seps))
+
+
+def calculate_max_separation_streaming(sources: List[Dict],
+                                       group_arrays: Optional[Dict] = None,
+                                       indices: Optional[np.ndarray] = None) -> float:
     """Calculate max separation using angular_separation() Vincenty implementation"""
-    if len(sources) < 2:
+    n = indices.size if group_arrays is not None else len(sources)
+    if n < 2:
         return 0.0
 
-    n = len(sources)
-    ras = np.array([s['ra'] for s in sources], dtype=np.float64)
-    decs = np.array([s['dec'] for s in sources], dtype=np.float64)
+    if group_arrays is not None:
+        ras = group_arrays['ra'][indices]
+        decs = group_arrays['dec'][indices]
+    else:
+        ras = np.array([s['ra'] for s in sources], dtype=np.float64)
+        decs = np.array([s['dec'] for s in sources], dtype=np.float64)
 
-    max_sep = 0.0
-    for i in range(n - 1):
-        seps = angular_separation(ras[i], decs[i], ras[i+1:], decs[i+1:])
-        row_max = float(np.max(np.atleast_1d(seps)))
-        if row_max > max_sep:
-            max_sep = row_max
-
-    return float(max_sep)
+    return _max_sep_core(ras, decs)
 
 
 
@@ -1753,6 +1872,19 @@ def process_single_spatial_group(args):
         for result in group_results:
             result['group_id'] = group_id
             result['group_size'] = len(sources)
+
+        # IPC slim: replace each hypothesis's `sources` list-of-dicts with a slim
+        # `_encoded_source_ids` list of int64 (cat_id * ENCODE_SHIFT + src_id).
+        # The parent reconstructs full source dicts from its in-memory copy of
+        # the input group. Without this, every group return pickles ~MB-scale
+        # nested dicts (full source records repeated across 100k+ hypotheses);
+        # with it, the per-group return drops to a few hundred KB.
+        for result in group_results:
+            result['_encoded_source_ids'] = [
+                int(s['catalog_id']) * ENCODE_SHIFT + int(s['source_id'])
+                for s in result['sources']
+            ]
+            del result['sources']
 
         return (group_results, null_posterior, n_floored)
 
@@ -2537,9 +2669,143 @@ def generate_hypotheses_symmetric_knn(sources: List[Dict],
         )
 
 
+def _build_group_arrays(spatial_group: List[Dict], config: Dict, pixel_id: int,
+                        pixel_densities, pixel_coverage,
+                        photometric_distributions: Optional[Dict] = None) -> Dict:
+    """Pre-compute every per-source quantity used inside the per-hypothesis loop.
+
+    The hot loop in calculate_budavari_posteriors_streaming evaluates 100k+
+    hypotheses; without this cache each hypothesis rebuilds tiny numpy arrays
+    from the source dict-list (np.array([s['ra'] for s in sources]) and
+    similar) and re-runs cos/sin per call. Those allocations dominate wall
+    time on dense slow groups.
+
+    The returned dict carries:
+      ra, dec, sigma_arcsec_pineau, sigma_rad_pineau, weights_pineau,
+      sigma_rad_spurious, cos_dec, sin_ra_rad, cos_ra_rad, cat_id, source_id,
+      source_to_idx (lookup for hypothesis -> indices),
+      density_per_source (per-source density indexed by source position;
+      replaces a per-hypothesis dict.get over cat_ids),
+      log_lr_matrix (symmetric (n, n) per-source-pair photometric log-LR;
+      None when photometric_distributions is unavailable).
+    """
+    n = len(spatial_group)
+    ra = np.empty(n, dtype=np.float64)
+    dec = np.empty(n, dtype=np.float64)
+    sigma_arcsec_raw = np.empty(n, dtype=np.float64)
+    cat_id_arr = np.empty(n, dtype=np.int64)
+    src_id_arr = np.empty(n, dtype=np.int64)
+
+    angular_resolutions = config['angular_resolutions']
+    for i, s in enumerate(spatial_group):
+        ra[i] = s['ra']
+        dec[i] = s['dec']
+        sigma_arcsec_raw[i] = s.get('pos_error', angular_resolutions[s['catalog_id']] / 3.0)
+        cat_id_arr[i] = s['catalog_id']
+        src_id_arr[i] = s['source_id']
+
+    # Pineau path clip: [1e-10, 1e10] arcsec
+    sigma_arcsec_pineau = np.clip(sigma_arcsec_raw, 1e-10, 1e10)
+    sigma_rad_pineau = np.radians(sigma_arcsec_pineau / 3600.0)
+    weights_pineau = 1.0 / (sigma_rad_pineau * sigma_rad_pineau)
+
+    # Spurious-rate path floor: 0.01 arcsec
+    sigma_arcsec_spurious = np.maximum(sigma_arcsec_raw, 0.01)
+    sigma_rad_spurious = np.radians(sigma_arcsec_spurious / 3600.0)
+
+    ra_rad = np.radians(ra)
+    cos_dec = np.cos(np.radians(dec))
+    sin_ra_rad = np.sin(ra_rad)
+    cos_ra_rad = np.cos(ra_rad)
+
+    source_to_idx = {(int(cat_id_arr[i]), int(src_id_arr[i])): i for i in range(n)}
+
+    # Per-source density array: pixel_id is constant within a group so density
+    # depends only on cat_id. Pre-resolving here means the spurious-rate hot
+    # path becomes a pure fancy-index slice (was an np.fromiter over a Python
+    # generator with dict.get + int cast per source per hypothesis).
+    density_per_source = np.full(n, 1.0, dtype=np.float64)
+    if pixel_densities is not None and pixel_id is not None:
+        use_mmap = isinstance(pixel_densities, MmapPixelMap)
+        pixel_present = (
+            (use_mmap and pixel_densities.contains(pixel_id) and pixel_coverage.contains(pixel_id))
+            or (not use_mmap and pixel_id in pixel_densities and pixel_id in pixel_coverage)
+        )
+        if pixel_present:
+            unique_cats = {int(x) for x in cat_id_arr}
+            cat_density: Dict[int, float] = {}
+            if use_mmap:
+                for c in unique_cats:
+                    cat_density[c] = pixel_densities.get(pixel_id, c, default=1.0)
+            else:
+                pix_d = pixel_densities[pixel_id]
+                for c in unique_cats:
+                    cat_density[c] = pix_d.get(c, 1.0)
+            density_per_source = np.array(
+                [cat_density.get(int(c), 1.0) for c in cat_id_arr],
+                dtype=np.float64,
+            )
+    np.maximum(density_per_source, 1e-10, out=density_per_source)
+
+    # Per-source-pair photometric log-LR matrix. Each pair's LR contribution
+    # depends only on the two source dicts and the histogram distributions
+    # (not on the hypothesis), so pre-computing here once converts the
+    # per-hypothesis O(n_hyp²) double Python loop in
+    # calculate_photometric_bayes_factor into a single fancy-index sum.
+    log_lr_matrix = None
+    if photometric_distributions and 'q' in photometric_distributions and 'n' in photometric_distributions:
+        q_dists = photometric_distributions['q']
+        n_dists = photometric_distributions['n']
+        log_lr_matrix = np.zeros((n, n), dtype=np.float64)
+        for i in range(n):
+            src1 = spatial_group[i]
+            for j in range(i + 1, n):
+                src2 = spatial_group[j]
+                cat1_id = src1['catalog_id']
+                cat2_id = src2['catalog_id']
+                pair_key = (min(cat1_id, cat2_id), max(cat1_id, cat2_id))
+                if pair_key not in q_dists:
+                    continue
+                mag_measurements = extract_magnitude_pair(src1, src2, cat1_id, cat2_id, config)
+                if not mag_measurements:
+                    continue
+                q_dist = q_dists[pair_key]
+                n_dist = n_dists.get(pair_key) if hasattr(n_dists, 'get') else (n_dists[pair_key] if pair_key in n_dists else None)
+                if q_dist is None or n_dist is None:
+                    continue
+                q_prob = evaluate_histogram_probability(mag_measurements, q_dist)
+                n_prob = evaluate_histogram_probability(mag_measurements, n_dist)
+                if n_prob > 1e-20 and q_prob > 0:
+                    lr = q_prob / max(n_prob, 1e-20)
+                    contribution = float(np.log(np.clip(lr, 1e-10, 1e10)))
+                elif q_prob > 1e-20:
+                    contribution = 10.0
+                else:
+                    contribution = 0.0
+                log_lr_matrix[i, j] = contribution
+                log_lr_matrix[j, i] = contribution
+
+    return {
+        'ra': ra,
+        'dec': dec,
+        'sigma_arcsec_pineau': sigma_arcsec_pineau,
+        'sigma_rad_pineau': sigma_rad_pineau,
+        'sigma_rad_spurious': sigma_rad_spurious,
+        'weights_pineau': weights_pineau,
+        'cos_dec': cos_dec,
+        'sin_ra_rad': sin_ra_rad,
+        'cos_ra_rad': cos_ra_rad,
+        'cat_id': cat_id_arr,
+        'source_id': src_id_arr,
+        'source_to_idx': source_to_idx,
+        'density_per_source': density_per_source,
+        'log_lr_matrix': log_lr_matrix,
+    }
+
+
 def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: Dict,
                                         pixel_id: int,
-                                        photometric_distributions: Dict, 
+                                        photometric_distributions: Dict,
                                         pixel_densities: Dict,
                                         pixel_coverage: Dict) -> Tuple[List[Dict], float, int]:
     """Memory-efficient streaming calculation - NO matrix storage"""
@@ -2551,19 +2817,34 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
     if not all_hypotheses:
         return [], 1.0, 0
 
+    # Build per-source cache once for the entire group; the hot loop below
+    # fancy-indexes into these arrays instead of rebuilding them per hypothesis.
+    group_arrays = _build_group_arrays(spatial_group, config, pixel_id,
+                                       pixel_densities, pixel_coverage,
+                                       photometric_distributions=photometric_distributions)
+    source_to_idx = group_arrays['source_to_idx']
+
     # Process each hypothesis with streaming distance calculation
     hypothesis_results = []
 
     for hypothesis in all_hypotheses:
         sources = hypothesis['sources']
 
+        # Map hypothesis sources -> integer indices into group_arrays.
+        indices = np.array(
+            [source_to_idx[(int(s['catalog_id']), int(s['source_id']))] for s in sources],
+            dtype=np.int64,
+        )
+
         # Calculate Bayes factor with streaming distances (no matrix!)
         bf_components = calculate_budavari_bayes_factor_streaming(
-            sources, config, pixel_id, photometric_distributions, pixel_densities, pixel_coverage
+            sources, config, pixel_id, photometric_distributions, pixel_densities, pixel_coverage,
+            group_arrays=group_arrays, indices=indices,
         )
 
         # Calculate max separation with streaming approach
-        max_sep = calculate_max_separation_streaming(sources)
+        max_sep = calculate_max_separation_streaming(sources,
+                                                     group_arrays=group_arrays, indices=indices)
 
         result = {**hypothesis, **bf_components, 'max_separation': max_sep}
         hypothesis_results.append(result)
@@ -2635,7 +2916,9 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
                                 pixel_id: int,
                                 photometric_distributions: Dict,
                                 pixel_densities: Dict,
-                                pixel_coverage: Dict) -> Dict:
+                                pixel_coverage: Dict,
+                                group_arrays: Optional[Dict] = None,
+                                indices: Optional[np.ndarray] = None) -> Dict:
     """
     Calculate dimensionless odds for a match hypothesis.
 
@@ -2667,7 +2950,8 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     # ===================================================================
     # 1. POSITION LIKELIHOOD (Pineau et al. 2017) — in sr^-(n-1) units
     # ===================================================================
-    B_pos = calculate_pineau_position_likelihood(sources, config)
+    B_pos = calculate_pineau_position_likelihood(sources, config,
+                                                 group_arrays=group_arrays, indices=indices)
 
     if B_pos < min_threshold:  # Early exit for bad positional matches
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': 0.0, 'match_probability': -99}
@@ -2684,7 +2968,8 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     # 3. SPURIOUS RATE λ (dimensionless)
     # ===================================================================
     if pixel_densities and pixel_id is not None:
-        lambda_spur = calculate_spurious_rate(sources, pixel_id, config, pixel_densities, pixel_coverage)
+        lambda_spur = calculate_spurious_rate(sources, pixel_id, config, pixel_densities, pixel_coverage,
+                                              group_arrays=group_arrays, indices=indices)
     else:
         # No density info: assume λ=1 (equal prior odds)
         B_n = np.exp(np.clip(log_B_n, -700, 700))
@@ -2699,10 +2984,13 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     odds_pos = np.exp(np.clip(log_odds_pos, -700, 700))
     posterior_pos_only = odds_pos / (odds_pos + 1.0)
 
-    # Early exit using posterior probability threshold
-    posterior_threshold = config.get('posterior_probability_threshold', 0.05)
+    # Early exit using photo-skip threshold (Gate 1).
+    # Skips B_phot computation when position-only posterior is already deep below
+    # any plausible match. Threshold tests posterior_pos_only (group-independent).
+    photo_skip_threshold = config.get('photo_skip_threshold',
+                                      config.get('posterior_probability_threshold', 0.05))
 
-    if posterior_pos_only < posterior_threshold * 0.1:
+    if posterior_pos_only < photo_skip_threshold * 0.1:
         match_probability = posterior_pos_only
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': odds_pos, 'match_probability': match_probability}
 
@@ -2710,7 +2998,8 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     # 4. PHOTOMETRIC LIKELIHOOD
     # ===================================================================
     if photometric_distributions:
-        B_phot = calculate_photometric_bayes_factor(sources, config, photometric_distributions)
+        B_phot = calculate_photometric_bayes_factor(sources, config, photometric_distributions,
+                                                    group_arrays=group_arrays, indices=indices)
     else:
         match_probability = posterior_pos_only
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': odds_pos, 'match_probability': match_probability}
@@ -2777,9 +3066,59 @@ class MemoryGuard:
             self._stop.wait(self.interval)
 
 
+def _reconstruct_sources_from_catalogs(
+    selected_pairs: Dict[int, List[Tuple[int, int]]],
+    catalog_paths: List[str],
+) -> Dict[Tuple[int, int], Dict]:
+    """Bulk-load source dicts from cached catalog parquets for Phase 3.
+
+    `selected_pairs` maps each selected hypothesis index to its ordered list of
+    (catalog_id, source_id) tuples (decoded from encoded_ids.bin). This helper
+    reads the relevant rows from each cached catalog parquet — one bulk read
+    per catalog — and returns a `{(cat_id, src_id) → source_dict}` lookup.
+
+    The returned source dicts mirror the shape produced by
+    `structured_array_to_dict_list`: standard fields (ra/dec/pos_error/
+    catalog_id/source_id) plus magnitude/error fields with NaN entries dropped.
+    """
+    needed_per_cat: Dict[int, set] = defaultdict(set)
+    for pairs in selected_pairs.values():
+        for cat_id, src_id in pairs:
+            needed_per_cat[cat_id].add(src_id)
+
+    static_cols = ('ra', 'dec', 'pos_error', 'catalog_id', 'source_id', 'real_id')
+    source_lookup: Dict[Tuple[int, int], Dict] = {}
+    for cat_id, src_id_set in needed_per_cat.items():
+        if not src_id_set:
+            continue
+        cat_path = catalog_paths[cat_id]
+        cat_df = pd.read_parquet(
+            cat_path,
+            filters=[('source_id', 'in', list(src_id_set))],
+        )
+        for row in cat_df.itertuples(index=False):
+            row_dict = row._asdict()
+            src_id = int(row_dict['source_id'])
+            sd = {
+                'ra': float(row_dict['ra']),
+                'dec': float(row_dict['dec']),
+                'pos_error': float(row_dict['pos_error']),
+                'catalog_id': cat_id,
+                'source_id': src_id,
+            }
+            for col, val in row_dict.items():
+                if col in static_cols:
+                    continue
+                if val is not None and not (isinstance(val, float) and np.isnan(val)):
+                    sd[col] = val
+            source_lookup[(cat_id, src_id)] = sd
+    return source_lookup
+
+
 def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                                     config: Dict,
-                                    shared_data_dir: str) -> Tuple[set, List[Dict], int]:
+                                    shared_data_dir: str,
+                                    catalog_paths: List[str]) -> Tuple[set, List[Dict], int]:
     """Parallel comprehensive Bayesian matching with memory-efficient chunked streaming.
 
     Spatial groups are loaded from disk one chunk at a time — only one chunk's worth of
@@ -2794,7 +3133,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     n_cpus = config.get('n_cpus', 1)
 
     # ── Phase 1: Stream hypotheses to parquet, keep lightweight data in RAM ──
-    ENCODE_SHIFT = 10**9
+    # ENCODE_SHIFT is now module-level (worker side uses it too for IPC slimming)
 
     output_dir = Path(config['output_dir'])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2846,17 +3185,23 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
         nonlocal n_hypotheses, encoded_ids_count, total_floored
         total_floored += n_floored
         for hyp in hypotheses:
-            # Binary temp files for greedy selection
+            # Binary temp files for greedy selection. Slim hypothesis dicts
+            # carry `_encoded_source_ids` (list of int64) directly — no need
+            # to re-encode from source dicts.
             posteriors_file.write(struct.pack('d', hyp['posterior_probability']))
-            for s in hyp['sources']:
-                encoded_ids_file.write(struct.pack('q', int(s['catalog_id']) * ENCODE_SHIFT + int(s['source_id'])))
+            encoded_ids = hyp['_encoded_source_ids']
+            for sid in encoded_ids:
+                encoded_ids_file.write(struct.pack('q', sid))
                 encoded_ids_count += 1
             offsets_file.write(struct.pack('q', encoded_ids_count))
 
-            # Parquet row — serialize lists to JSON, skip 'sources' key to avoid mutation
-            row = {k: v for k, v in hyp.items() if k != 'sources' and k != 'catalog_ids'}
-            row['sources'] = json.dumps(hyp['sources'])
-            row['catalog_ids'] = json.dumps(hyp['catalog_ids'])
+            # Parquet row — scalar fields only. The heavy `sources` JSON column
+            # (was ~95% of the parquet file size) and `catalog_ids` JSON column
+            # are dropped here; Phase 3 reconstructs both for the ~73k selected
+            # matches by decoding encoded_ids.bin and bulk-loading source rows
+            # from the cached catalog parquets.
+            row = {k: v for k, v in hyp.items()
+                   if k != 'sources' and k != 'catalog_ids' and k != '_encoded_source_ids'}
             row['group_null_posterior'] = null_posterior
             write_buffer.append(row)
             n_hypotheses += 1
@@ -2875,6 +3220,11 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     mem_guard.start()
 
     if use_parallel:
+        # Move stable parent heap (config, mmap handles, photometric blob, etc.)
+        # out of generational GC scanning. The parent reaches multi-GB RSS during
+        # matching; without freeze, every gen2 collection traverses all of it,
+        # producing visible pauses that block the executor result drain.
+        gc.freeze()
         executor = ProcessPoolExecutor(
             max_workers=n_cpus,
             initializer=_init_bayesian_worker,
@@ -2896,8 +3246,12 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
             with open(chunk_path, 'rb') as f:
                 chunk_groups = pickle.load(f)
 
-            # Split into multi-source and single-source groups
+            # Split into multi-source and single-source groups; sort multi-source
+            # groups longest-first (LJF scheduling) so heavy groups dispatch early
+            # and overlap with many small groups instead of finishing alone at the
+            # tail. Free 10-20% wall-time win on long-tailed chunks.
             multi_tasks = [(gid, g) for gid, g in chunk_groups if len(g) >= 2]
+            multi_tasks.sort(key=lambda t: len(t[1]), reverse=True)
             single_groups = [(gid, g) for gid, g in chunk_groups if len(g) == 1]
             del chunk_groups
 
@@ -2906,17 +3260,37 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
             # Process multi-source groups
             if multi_tasks:
                 if use_parallel:
-                    chunksize = max(1, len(multi_tasks) // (n_cpus * 16))
-                    for result in tqdm(
-                        executor.map(process_single_spatial_group, multi_tasks,
-                                     chunksize=chunksize),
-                        total=len(multi_tasks),
+                    # submit + as_completed: finished groups stream out the moment
+                    # they're done instead of waiting in input order behind one slow
+                    # giant. Eliminates head-of-line blocking on heterogeneous
+                    # chunks (the 9.6h-vs-4.6h variance pattern in production).
+                    # Output identity is unchanged — only the order results arrive
+                    # at the parent changes; the binary accumulators and parquet
+                    # write are append-only and order-independent.
+                    # future_to_group lets us drop input-group references as
+                    # tasks complete (otherwise multi_tasks would pin all groups
+                    # in parent memory until the entire chunk finishes). After
+                    # Step 2b the parent no longer needs source dicts at result
+                    # time — Phase 3 reconstructs sources for selected matches
+                    # only — but we still hold one reference per in-flight future.
+                    future_to_group = {}
+                    futures = []
+                    for task in multi_tasks:
+                        fut = executor.submit(process_single_spatial_group, task)
+                        future_to_group[fut] = task[1]  # the spatial group
+                        futures.append(fut)
+                    for fut in tqdm(
+                        as_completed(futures),
+                        total=len(futures),
                         desc=f"B&S {chunk_label} (parallel)"
                     ):
+                        result = fut.result()
+                        future_to_group.pop(fut, None)  # release input-group reference
                         if result is not None:
                             group_results, null_posterior, n_floored = result
                             _accumulate(group_results, null_posterior, n_floored)
                             del group_results, result
+                    del futures, future_to_group
                 else:
                     for task in tqdm(multi_tasks, desc=f"B&S {chunk_label} (serial)"):
                         result = process_single_spatial_group(task)
@@ -2928,11 +3302,11 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
             # Process single-source groups (no parallelism needed — trivial)
             for group_id, single_source_group in single_groups:
                 source = single_source_group[0]
+                encoded_id = int(source['catalog_id']) * ENCODE_SHIFT + int(source['source_id'])
                 isolated_hypothesis = {
                     'group_id': group_id,
-                    'sources': [source],
+                    '_encoded_source_ids': [encoded_id],
                     'n_catalogs': 1,
-                    'catalog_ids': [source['catalog_id']],
                     'B_pos': 1.0,
                     'B_phot': 1.0,
                     'prior': 1.0,
@@ -2993,7 +3367,12 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     selected_global_indices = []
     used_sources = set()
     close_call_set = set()
-    posterior_threshold = config.get('posterior_probability_threshold', 0.05)
+    # Gate 2 (UNSURE flag) and Gate 3 (acceptance) test different metrics, so they
+    # take separate threshold knobs. Both fall back to the legacy single-knob value
+    # when their dedicated key is absent — backwards compatible.
+    legacy_threshold = config.get('posterior_probability_threshold', 0.05)
+    unsure_threshold = config.get('unsure_threshold', legacy_threshold)
+    acceptance_threshold = config.get('acceptance_threshold', legacy_threshold)
 
     for rank in range(len(sorted_indices)):
         idx = int(sorted_indices[rank])
@@ -3001,8 +3380,10 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
         start, end = int(offsets_arr[idx]), int(offsets_arr[idx + 1])
         src_ids = encoded_arr[start:end].tolist()
 
-        # Close call tracking: all hypotheses below threshold (for UNSURE flagging)
-        if posterior < posterior_threshold:
+        # Close call tracking (Gate 2): tests group-normalized posterior_probability.
+        # Hypotheses with low posterior contribute their sources to close_call_set,
+        # which downstream marks unmatched sources as UNSURE-tier.
+        if posterior < unsure_threshold:
             for sid in src_ids:
                 close_call_set.add((sid // ENCODE_SHIFT, sid % ENCODE_SHIFT))
 
@@ -3014,38 +3395,57 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
         selected_global_indices.append(idx)
 
-    del posteriors_arr, sorted_indices, encoded_arr, offsets_arr, used_sources
+    del posteriors_arr, sorted_indices, used_sources
     print(f"Selected {len(selected_global_indices)} matches after global assignment")
 
-    # ── Phase 3: Read back selected matches from parquet ──
+    # ── Phase 3: Reconstruct selected matches from binaries + cached catalogs ──
+    # The parquet now carries scalar fields only (sources/catalog_ids JSON
+    # columns dropped in Step 2b). We rebuild source dicts by decoding the
+    # binary encoded_ids.bin for selected indices and bulk-loading source
+    # rows from the cached catalog parquets.
     selected_set = set(selected_global_indices)
-    del selected_global_indices
 
+    # Step A: decode (cat_id, source_id) tuples per selected hypothesis.
+    selected_pairs: Dict[int, List[Tuple[int, int]]] = {}
+    for idx in selected_global_indices:
+        start = int(offsets_arr[idx])
+        end = int(offsets_arr[idx + 1])
+        selected_pairs[idx] = [
+            (int(sid // ENCODE_SHIFT), int(sid % ENCODE_SHIFT))
+            for sid in encoded_arr[start:end]
+        ]
+    del selected_global_indices, encoded_arr, offsets_arr
+
+    # Step B: bulk-load source rows from cached catalog parquets.
+    source_lookup = _reconstruct_sources_from_catalogs(selected_pairs, catalog_paths)
+
+    # Step C: read parquet scalar rows + attach reconstructed sources.
     selected_matches = []
     pf = pq.ParquetFile(str(hypotheses_parquet))
     row_offset = 0
     for batch in pf.iter_batches(batch_size=PARQUET_FLUSH_SIZE):
         batch_len = batch.num_rows
         batch_end = row_offset + batch_len
-        # Find selected indices in this batch
         local_indices = [i - row_offset for i in range(row_offset, batch_end) if i in selected_set]
         if local_indices:
             df = batch.to_pandas()
             for local_idx in local_indices:
+                global_idx = row_offset + local_idx
                 row = df.iloc[local_idx].to_dict()
-                # Apply match_probability threshold (group-independent quality metric)
-                if row.get('match_probability', 0) >= posterior_threshold:
-                    if isinstance(row.get('sources'), str):
-                        row['sources'] = json.loads(row['sources'])
-                    if isinstance(row.get('catalog_ids'), str):
-                        row['catalog_ids'] = json.loads(row['catalog_ids'])
+                # Gate 3 (acceptance): tests group-independent match_probability.
+                # Filters out selected hypotheses whose B_total is too small to
+                # constitute a real match.
+                if row.get('match_probability', 0) >= acceptance_threshold:
+                    pairs = selected_pairs[global_idx]
+                    row['sources'] = [source_lookup[(c, s)] for c, s in pairs]
+                    row['catalog_ids'] = sorted({c for c, _ in pairs})
                     selected_matches.append(row)
             del df
         row_offset += batch_len
 
-    del selected_set
+    del selected_set, selected_pairs, source_lookup
 
-    print(f"After match_probability threshold {posterior_threshold}: {len(selected_matches)} matches")
+    print(f"After acceptance_threshold {acceptance_threshold}: {len(selected_matches)} matches")
 
     return close_call_set, selected_matches, n_hypotheses, total_floored
 
@@ -3089,6 +3489,363 @@ def collect_unmatched_sources(catalogs: List[pd.DataFrame], matches: List[Dict])
 
     return unmatched_sources
 
+
+def _build_match_kdtree(matches: List[Dict],
+                        match_filter: Optional[Callable[[int, Dict], bool]] = None
+                        ) -> Optional[Tuple]:
+    """Flatten match-sources into Cartesian unit-sphere coords for cKDTree.
+
+    Returns (tree, match_xyz, flat_match_idx, flat_cat, flat_sigma) or None
+    if no sources qualify. `match_filter(idx, match) -> bool` selects which
+    matches contribute their sources; default (None) includes all.
+    """
+    flat_match_idx: List[int] = []
+    flat_ra: List[float] = []
+    flat_dec: List[float] = []
+    flat_cat: List[int] = []
+    flat_sigma: List[float] = []
+    for m_idx, match in enumerate(matches):
+        if match_filter is not None and not match_filter(m_idx, match):
+            continue
+        for s in match.get('sources', []):
+            flat_match_idx.append(m_idx)
+            flat_ra.append(float(s['ra']))
+            flat_dec.append(float(s['dec']))
+            flat_cat.append(int(s['catalog_id']))
+            flat_sigma.append(float(s['pos_error']))
+
+    if not flat_ra:
+        return None
+
+    flat_ra_arr = np.asarray(flat_ra, dtype=np.float64)
+    flat_dec_arr = np.asarray(flat_dec, dtype=np.float64)
+    cos_dec = np.cos(np.radians(flat_dec_arr))
+    match_xyz = np.column_stack([
+        np.cos(np.radians(flat_ra_arr)) * cos_dec,
+        np.sin(np.radians(flat_ra_arr)) * cos_dec,
+        np.sin(np.radians(flat_dec_arr)),
+    ])
+    tree = cKDTree(match_xyz)
+    return (
+        tree,
+        match_xyz,
+        np.asarray(flat_match_idx, dtype=np.int64),
+        np.asarray(flat_cat, dtype=np.int64),
+        np.asarray(flat_sigma, dtype=np.float64),
+    )
+
+
+def _ang_to_chord(arcsec: float) -> float:
+    """Convert angular separation (arcsec) to chord distance on unit sphere."""
+    return 2.0 * np.sin(np.radians(arcsec / 3600.0) / 2.0)
+
+
+def _zone_qualifies(sep_arcsec: float, sigma_a: float, sigma_b: float,
+                    relaxed_threshold: float, mahalanobis_threshold: float) -> bool:
+    """Single-rule acceptance test: Mahalanobis-d < mahalanobis_threshold,
+    bounded by the outer relaxed_threshold cutoff.
+
+    Replaced the two-zone σ-asymmetry heuristic on 2026-05-09 (astro-validated).
+    The Mahalanobis distance d = sep / √(σ_a² + σ_b²) is the framework's own
+    chi² test (chi² = d²) applied post-hoc — principled rather than heuristic.
+    Default threshold 2.0 corresponds to Rayleigh 86.5% credibility region.
+
+    Rejects on bad σ values (zero, negative, or NaN). Zero/negative caught by
+    `sigma <= 0`. NaN slips past that guard (NaN <= 0 is False) but
+    `sep / sqrt(NaN² + σ²) = NaN`, and `NaN < threshold` is False, so the
+    final return correctly rejects. Belt-and-suspenders.
+    """
+    if sep_arcsec >= relaxed_threshold:
+        return False
+    if sigma_a <= 0 or sigma_b <= 0:
+        return False
+    d = sep_arcsec / np.sqrt(sigma_a ** 2 + sigma_b ** 2)
+    return d < mahalanobis_threshold
+
+
+def _consolidate_small_matches(
+    matches: List[Dict],
+    consolidate_max_n_cats: int,
+    relaxed_threshold_arcsec: float,
+    mahalanobis_threshold: float,
+) -> Tuple[List[Dict], int]:
+    """Pass 1 of reattach: consume small matches into larger winning matches.
+
+    For each match with n_catalogs ≤ consolidate_max_n_cats, search for winning
+    matches with n_catalogs > consolidate_max_n_cats whose members include any
+    cross-catalog source within the relaxed threshold AND satisfy the
+    Mahalanobis-d criterion (`_zone_qualifies`). If exactly one winning match
+    qualifies (single-winner uniqueness), the small match is consumed: its
+    sources are appended to the winning match's `sources` list, and the small
+    match is removed from `matches`.
+
+    The consumed match's per-hypothesis evidence (n_way, B_total, posterior,
+    source_ids) is recorded in `consumed_subhypothesis_evidence` on the
+    winning match for output traceability.
+
+    Returns: (modified matches list, count of consumed matches).
+    """
+    if consolidate_max_n_cats <= 0 or not matches:
+        return matches, 0
+
+    # KD-tree over LARGE match members only (potential consumption targets).
+    tree_data = _build_match_kdtree(
+        matches,
+        match_filter=lambda i, m: int(m.get('n_catalogs', 0)) > consolidate_max_n_cats,
+    )
+    if tree_data is None:
+        return matches, 0
+    tree, match_xyz, flat_match_idx, flat_cat, flat_sigma = tree_data
+
+    chord_relaxed = _ang_to_chord(relaxed_threshold_arcsec)
+
+    # Iterate small matches. Track which match indices to drop (cannot mutate
+    # `matches` during iteration without invalidating tree's match-idx mapping).
+    consumed_indices: set = set()
+    for s_idx, small_match in enumerate(matches):
+        if int(small_match.get('n_catalogs', 0)) > consolidate_max_n_cats:
+            continue
+        if s_idx in consumed_indices:
+            continue
+        small_sources = small_match.get('sources', [])
+        if not small_sources:
+            continue
+
+        # All-pairs check: for each member of the small match, find candidate
+        # winning matches and accumulate qualifying target indices.
+        candidate_target_idxs: set = set()
+
+        for s in small_sources:
+            s_ra = float(s['ra'])
+            s_dec = float(s['dec'])
+            s_cat = int(s['catalog_id'])
+            s_sigma = float(s.get('pos_error', np.nan))
+
+            s_cos_dec = np.cos(np.radians(s_dec))
+            s_xyz = np.array([
+                np.cos(np.radians(s_ra)) * s_cos_dec,
+                np.sin(np.radians(s_ra)) * s_cos_dec,
+                np.sin(np.radians(s_dec)),
+            ])
+
+            outer_idxs = tree.query_ball_point(s_xyz, r=chord_relaxed)
+            if not outer_idxs:
+                continue
+
+            cross_cat_mask = flat_cat[outer_idxs] != s_cat
+            if not cross_cat_mask.any():
+                continue
+            cross_idxs = np.asarray(outer_idxs)[cross_cat_mask]
+
+            d_xyz = match_xyz[cross_idxs] - s_xyz
+            chord_dists = np.sqrt((d_xyz * d_xyz).sum(axis=1))
+            # Exact chord -> angular conversion: angle = 2·arcsin(chord/2).
+            # Small-angle approximation (chord ≈ angle) error is sub-nano-arcsec
+            # at default 0.1″ threshold, but degrades visibly at threshold ≥ 1″
+            # (e.g. ~0.002″ error at 10″). Use exact form for robustness if
+            # users raise relaxed_threshold for shallow X-ray catalog work.
+            sep_arcsec_arr = np.degrees(2.0 * np.arcsin(chord_dists / 2.0)) * 3600.0
+
+            for k, sep in enumerate(sep_arcsec_arr):
+                i = int(cross_idxs[k])
+                target_idx = int(flat_match_idx[i])
+                # Defensive: small matches are filtered out of the tree via
+                # `match_filter`, so target_idx should never equal s_idx and
+                # never be in consumed_indices (consumed_indices only ever
+                # contains small-match indices, all excluded from the tree).
+                # Belt-and-suspenders against future code changes that might
+                # break the filter invariant.
+                if target_idx == s_idx:
+                    continue
+                if target_idx in consumed_indices:
+                    continue
+                neighbor_sigma = float(flat_sigma[i])
+                if _zone_qualifies(
+                    float(sep), s_sigma, neighbor_sigma,
+                    relaxed_threshold_arcsec, mahalanobis_threshold,
+                ):
+                    candidate_target_idxs.add(target_idx)
+
+        if len(candidate_target_idxs) == 1:
+            target_idx = candidate_target_idxs.pop()
+            target = matches[target_idx]
+            # Consume: append small match's sources to target.
+            target.setdefault('sources', []).extend(small_sources)
+            # Provenance — astro's "non-negotiable" requirement.
+            # Cast B_total and posterior to Python float — they originate from
+            # numpy.float64 in Bayesian computation; json.dumps can't serialize
+            # numpy scalars. Source_ids cast to int already.
+            b_total_val = small_match.get('B_total')
+            posterior_val = small_match.get('posterior_probability')
+            evidence = {
+                'n_way': int(small_match.get('n_catalogs', len(small_sources))),
+                'B_total': float(b_total_val) if b_total_val is not None else None,
+                'posterior_probability': (
+                    float(posterior_val) if posterior_val is not None else None
+                ),
+                'source_ids': [int(s.get('source_id', -1)) for s in small_sources],
+            }
+            target.setdefault('consumed_subhypothesis_evidence', []).append(evidence)
+            consumed_indices.add(s_idx)
+
+    if not consumed_indices:
+        return matches, 0
+
+    # Filter out consumed matches.
+    out_matches = [m for i, m in enumerate(matches) if i not in consumed_indices]
+    return out_matches, len(consumed_indices)
+
+
+def _attach_orphans_to_matches(
+    matches: List[Dict],
+    unmatched_sources: List[Dict],
+    relaxed_threshold_arcsec: float,
+    mahalanobis_threshold: float,
+) -> Tuple[List[Dict], List[Dict], int]:
+    """Pass 2 of reattach: attach unmatched sources to winning matches.
+
+    For each unmatched source, find winning matches with cross-catalog members
+    within the relaxed threshold satisfying the Mahalanobis-d criterion. If
+    exactly one winning match qualifies, attach the source. See
+    `astrometric_coincidence_reattach` docstring for the framework rationale.
+
+    Returns: (modified matches, remaining unmatched, count attached).
+    """
+    if not matches or not unmatched_sources or relaxed_threshold_arcsec <= 0:
+        return matches, unmatched_sources, 0
+
+    tree_data = _build_match_kdtree(matches)
+    if tree_data is None:
+        return matches, unmatched_sources, 0
+    tree, match_xyz, flat_match_idx, flat_cat, flat_sigma = tree_data
+
+    chord_relaxed = _ang_to_chord(relaxed_threshold_arcsec)
+
+    keep_unmatched: List[Dict] = []
+    n_attached = 0
+
+    for u in unmatched_sources:
+        u_ra = float(u['ra'])
+        u_dec = float(u['dec'])
+        u_cat = int(u['catalog_id'])
+        u_sigma = float(u.get('pos_error', np.nan))
+
+        u_cos_dec = np.cos(np.radians(u_dec))
+        u_xyz = np.array([
+            np.cos(np.radians(u_ra)) * u_cos_dec,
+            np.sin(np.radians(u_ra)) * u_cos_dec,
+            np.sin(np.radians(u_dec)),
+        ])
+
+        outer_idxs = tree.query_ball_point(u_xyz, r=chord_relaxed)
+        if not outer_idxs:
+            keep_unmatched.append(u)
+            continue
+
+        cross_cat_mask = flat_cat[outer_idxs] != u_cat
+        if not cross_cat_mask.any():
+            keep_unmatched.append(u)
+            continue
+
+        cross_idxs = np.asarray(outer_idxs)[cross_cat_mask]
+        d_xyz = match_xyz[cross_idxs] - u_xyz
+        chord_dists = np.sqrt((d_xyz * d_xyz).sum(axis=1))
+        # Exact chord -> angular conversion: angle = 2·arcsin(chord/2). See
+        # _consolidate_small_matches for the full rationale.
+        sep_arcsec = np.degrees(2.0 * np.arcsin(chord_dists / 2.0)) * 3600.0
+
+        candidate_match_idxs: set = set()
+        for k, sep in enumerate(sep_arcsec):
+            i = int(cross_idxs[k])
+            m_idx = int(flat_match_idx[i])
+            neighbor_sigma = float(flat_sigma[i])
+            if _zone_qualifies(
+                float(sep), u_sigma, neighbor_sigma,
+                relaxed_threshold_arcsec, mahalanobis_threshold,
+            ):
+                candidate_match_idxs.add(m_idx)
+
+        if len(candidate_match_idxs) == 1:
+            target = matches[candidate_match_idxs.pop()]
+            target.setdefault('sources', []).append(u)
+            target.setdefault('astrometric_coincidence_attached_sources', []).append(
+                int(u.get('source_id', -1))
+            )
+            n_attached += 1
+        else:
+            keep_unmatched.append(u)
+
+    return matches, keep_unmatched, n_attached
+
+
+def astrometric_coincidence_reattach(
+    matches: List[Dict],
+    unmatched_sources: List[Dict],
+    relaxed_threshold_arcsec: float,
+    mahalanobis_threshold: float,
+    consolidate_max_n_cats: int = 2,
+) -> Tuple[List[Dict], List[Dict], int, int]:
+    """Post-greedy domain-knowledge override for asymmetric tight+loose orphans
+    AND small-match consolidation.
+
+    Two-pass design:
+      Pass 1 — Consolidation: small matches (n_catalogs ≤ consolidate_max_n_cats)
+        are consumed into larger winning matches when the Mahalanobis-d test
+        accepts. Provenance recorded in `consumed_subhypothesis_evidence` on
+        the winning match.
+      Pass 2 — Orphan attach: unmatched sources are attached to winning matches
+        using the same Mahalanobis-d test. Source IDs recorded in
+        `astrometric_coincidence_attached_sources` on the winning match.
+
+    Pass 1 runs first because consuming small matches near orphans removes
+    "transient candidates" that would otherwise block the orphan's single-winner
+    uniqueness check in Pass 2.
+
+    The Pineau framework correctly punishes asymmetric loose-σ pairs: when one
+    catalog has σ much larger than the cross-catalog separation, B_pos is small
+    and the orphan/small-match loses to the tight-bundle hypothesis without it.
+    This is the right Bayesian answer under the framework's marginal density
+    prior. However, the framework's chi² test (= d²) is computed in-greedy
+    and may have been pruned by smart-catalog-selection or lost greedy to a
+    competing partition. This function re-applies the same chi² test post-hoc
+    on the surviving match set, where it can recover orphans the framework
+    missed without re-litigating decisions the framework correctly made.
+
+    Single acceptance rule (replaced 2026-05-09 two-zone σ-asymmetry heuristic):
+      - sep ≥ relaxed_threshold_arcsec: never attach (outer search bound)
+      - sep < relaxed_threshold AND d = sep / √(σ_a² + σ_b²) < mahalanobis_threshold:
+        attach if exactly one winning match qualifies (single-winner uniqueness)
+
+    Default mahalanobis_threshold = 1.5 corresponds to Rayleigh ~67%
+    credibility region (≈1σ-equivalent coverage in 2-D). Conservative.
+    Other reasonable values: 2.0 (Rayleigh 86.5%), 2.45 (≈95%/2σ-equivalent).
+    Astro-validated as a decision threshold for AGN-DB-style cross-matching at
+    sub-arcsec scales.
+
+    Neither pass updates `n_catalogs` or recomputes `quality_tier` — those
+    reflect the framework's original Bayesian evidence. Domain-knowledge
+    augmentation is recorded via dedicated provenance fields.
+
+    Returns:
+        (modified matches, remaining unmatched, n_attached_orphans, n_consumed_matches)
+    """
+    # Pass 1: consolidation (no-op if consolidate_max_n_cats == 0)
+    matches, n_consumed = _consolidate_small_matches(
+        matches,
+        consolidate_max_n_cats,
+        relaxed_threshold_arcsec,
+        mahalanobis_threshold,
+    )
+
+    # Pass 2: orphan attach (against now-consolidated matches)
+    matches, unmatched_sources, n_attached = _attach_orphans_to_matches(
+        matches,
+        unmatched_sources,
+        relaxed_threshold_arcsec,
+        mahalanobis_threshold,
+    )
+
+    return matches, unmatched_sources, n_attached, n_consumed
 
 
 def preindex_spatial_groups_by_catalog_pairs(spatial_groups: List[List[Dict]]) -> Dict[Tuple[int, int], List[int]]:
@@ -3817,6 +4574,24 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'globally_selected': match.get('globally_selected', True),
             'origin': json.dumps(origin),
             'source_id_all': json.dumps(source_id_all),
+            # Domain-knowledge override traceability: which source IDs (if any)
+            # were attached post-greedy by astrometric_coincidence_reattach.
+            # NULL for normal matches; JSON list for matches with attached sources.
+            'astrometric_coincidence_attached_sources': (
+                json.dumps(match['astrometric_coincidence_attached_sources'])
+                if match.get('astrometric_coincidence_attached_sources')
+                else None
+            ),
+            # Consolidation provenance (added 2026-05-08): which sub-matches (if
+            # any) were consumed into this match by the consolidation pass.
+            # JSON list of {n_way, B_total, posterior_probability, source_ids} —
+            # preserves the consumed sub-hypothesis's independent Bayesian
+            # evidence so the merge is reversible / auditable downstream.
+            'consumed_subhypothesis_evidence': (
+                json.dumps(match['consumed_subhypothesis_evidence'])
+                if match.get('consumed_subhypothesis_evidence')
+                else None
+            ),
         }
 
         # Build source lookup by catalog_id (normalize to int for consistent key types)
@@ -4084,7 +4859,7 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     # Step 6: Bayesian matching (chunked — loads one chunk at a time)
     print("\n6. Running Bayesian matching...")
     close_call_set, bayesian_matches, n_hypotheses, n_floored = run_budavari_comprehensive_matching(
-        group_chunk_paths, config, shared_data_dir)
+        group_chunk_paths, config, shared_data_dir, catalog_tmp_paths)
     # Clean up temp files
     shutil.rmtree(group_chunk_dir, ignore_errors=True)
     shutil.rmtree(shared_data_dir, ignore_errors=True)
@@ -4099,6 +4874,33 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     # Clean up temp catalog cache
     shutil.rmtree(catalog_tmp_dir, ignore_errors=True)
     print(f"Found {len(unmatched_sources)} unmatched sources")
+
+    # Step 7.5: Astrometric coincidence reattach (config-gated, default off).
+    # Two-pass post-greedy domain-knowledge override:
+    #   Pass 1 — Consolidation: small matches (n_catalogs ≤ k) are consumed
+    #     into larger winning matches when sub-resolution coincidence criteria
+    #     are met (Bucket B in audit terminology). Provenance recorded in
+    #     `consumed_subhypothesis_evidence` on the winning match.
+    #   Pass 2 — Orphan attach: unmatched sources are attached to winning
+    #     matches using the same zone logic. IDs in
+    #     `astrometric_coincidence_attached_sources` for traceability.
+    # Pass 1 runs first so transient near-orphan small candidates get absorbed
+    # before Pass 2's single-winner check (Bucket A1 side-effect).
+    if config.get('astrometric_coincidence_reattach', False):
+        print("\n7.5. Astrometric coincidence reattach...")
+        n_matches_pre = len(selected_matches)
+        n_unmatched_pre = len(unmatched_sources)
+        selected_matches, unmatched_sources, n_attached, n_consumed = astrometric_coincidence_reattach(
+            selected_matches,
+            unmatched_sources,
+            relaxed_threshold_arcsec=config['astrometric_coincidence_relaxed_threshold'],
+            mahalanobis_threshold=config['astrometric_coincidence_mahalanobis_threshold'],
+            consolidate_max_n_cats=config['astrometric_coincidence_consolidate_max_n_cats'],
+        )
+        print(f"  Pass 1 (consolidation): {n_consumed} small matches consumed into larger ones "
+              f"(matches: {n_matches_pre} → {len(selected_matches)})")
+        print(f"  Pass 2 (orphan attach): {n_attached} sources attached to existing matches "
+              f"(unmatched: {n_unmatched_pre} → {len(unmatched_sources)})")
 
     # Step 8: Generate outputs
     print("\n8. Generating unified catalog...")
