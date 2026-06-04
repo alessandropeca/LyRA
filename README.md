@@ -13,6 +13,7 @@ LyRA performs probabilistic source association across multiple astronomical cata
 - **Position Uncertainty Handling**: Properly weights sources by measurement precision, with per-catalog-pair search radii
 - **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation, pre-indexed photometric distributions, and memory-efficient parallelism (works on Linux and macOS with any number of CPUs)
 - **Quality Classification**: SECURE/RELIABLE/POSSIBLE/UNSURE tiers for easy filtering
+- **Reproducible**: with `random_seed` set, two runs on identical input produce byte-identical output (deterministic tie-breaking + seeded sampling), even under parallel execution
 
 ## Installation
 
@@ -87,6 +88,9 @@ python lyra_main.py config.yaml
 | `export_hypotheses_csv` | Export `all_hypotheses.csv` in addition to parquet (can be 100 GB+ for large runs) | follows `export_csv` |
 | `matching_chunk_size` | Spatial groups per chunk during matching (lower = less RAM) | `50000` |
 | `memory_guard_gb` | Minimum available RAM (GB) before graceful shutdown (Linux only) | `20.0` |
+| `random_seed` | Seed for all sampling; ensures byte-identical reproducible runs | `42` |
+
+> **Reproducibility note:** With `random_seed` set, two runs on the same input produce byte-identical output. Determinism is enforced in two places: (1) the global greedy match assignment breaks posterior ties with a collision-resistant signature of each hypothesis's full source-id set (rather than the non-deterministic parallel-worker completion order), and (2) both the parent and worker RNGs are seeded so the photometric q(m)/n(m) sampling is fixed. Without a `random_seed`, the photometric sampling varies run-to-run by ±1-2 matches.
 
 > **Server note:** `n_cpus` can be set to the full core count of the machine. Before workers are forked, shared read-only data (photometric distributions, pixel densities, pixel coverage) is serialized to a temp pickle file and freed from the parent — each worker loads its own copy from disk. This avoids Python refcount-triggered COW page duplication that would otherwise inflate RAM by ~100 GB at 100+ catalogs. Accumulators during the matching phase write to binary temp files instead of growing Python lists in the parent. Catalogs and spatial groups are also cached to disk before the matching phase and loaded in chunks, keeping peak RAM bounded. On Linux, a memory guard thread monitors `/proc/meminfo` and triggers graceful shutdown if available RAM drops below the `memory_guard_gb` threshold. Worker processes are protected against orphaning via `PR_SET_PDEATHSIG`.
 

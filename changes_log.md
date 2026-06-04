@@ -1,5 +1,38 @@
 # LyRA v2.1 Changes Log
 
+## 2026-06-02 - Full run-to-run reproducibility (deterministic tie-breaking + parent RNG seed)
+
+### Problem
+Re-running the pipeline on unchanged input produced a slightly different total source count each run (~0.03% at production scale). Two independent non-determinism sources:
+1. **Non-deterministic tie-breaking in the global greedy assignment.** Hypotheses are produced by parallel HEALPix workers (`ProcessPoolExecutor` + `as_completed`), so the binary accumulator (`posteriors.bin` / `encoded_ids.bin`) is appended in non-deterministic worker-completion order. The greedy selection sorted by a single float (`np.argsort(posteriors_arr)`); since ~55.7% of production posteriors pile up at the exp(-700) clip floor (9.86e-305 — exact ties), those ties resolved by arrival order → different conflict resolution → wobbling unique-source count. `resolve_overlapping_matches` had the same single-key sort.
+2. **Unseeded parent-process RNG.** `random_seed: 42` (config.yaml) was only applied inside the worker function `_generate_hypotheses_all_catalogs`. The parent's Step-5 photometric sampling — `np.random.choice` (n(m), lines 4002-4003) and `random.sample` (q(m), lines 3891-3892) — ran unseeded → different photometric distributions each run → ±1-2 match drift.
+
+### Solution (4 edits, ~10 lines + 1 helper; sort keys and one seed call only — no change to matching math, thresholds, or candidate generation)
+- **New `_mix64()` helper** (after `ENCODE_SHIFT`, ~line 72): SplitMix64 finalizer — deterministic element-wise 64-bit avalanche hash over an int64 numpy array. Used to build a collision-resistant per-hypothesis signature.
+- **Site 1 — global greedy** (`run_budavari_comprehensive_matching`, Phase 2, ~line 3379): replaced `np.argsort(posteriors_arr)[::-1]` with a vectorized lexsort whose tie-break is a whole-id-set signature: `xor_sig = np.bitwise_xor.reduceat(_mix64(encoded_arr), offsets_arr[:-1])`, `sum_sig = np.add.reduceat(...)`, then `np.lexsort((sum_sig, xor_sig, posteriors_arr))[::-1]`. Two independent set-reductions make a residual tie require a ~2^-128 double hash collision. Stays fully vectorized (no per-row Python — required at 100M+ rows). Empty-array guard added. The first-encoded-id-only signature the reviewers flagged was rejected (collides on hypotheses sharing an anchor → falls back to arrival order).
+- **Site 2 — `resolve_overlapping_matches`** (~line 4953): added `tuple(sorted((catalog_id, source_id) ...))` tiebreaker (unique per match; only ~73k matches so a Python tuple key is fine). Uses `.get('sources', [])` for consistency with the existing greedy loop.
+- **Parent RNG seed** (`run_lyra_pipeline`, ~line 4787): seed `random` and `np.random` from `config['random_seed']` at pipeline start so the Step-5 q(m)/n(m) draws are deterministic.
+
+### Items from the original proposal explicitly dropped
+- `solve_global_budavari_assignment` — no longer exists (inlined 2026-04-01).
+- `lyra_tournament.py` — not in this repo.
+- FP-rounding step — phantom; each posterior is computed entirely within one worker for one group, so there is no cross-worker float-summation to neutralize.
+- `all_hypotheses.sort` at the two intra-worker sites — already deterministic (intra-group, serial within a worker).
+
+### Multi-agent review
+python-code-architect + bug-hunter both independently caught the load-bearing flaw in the original first-id-only signature (equal-posterior + equal-first-id rows would still resolve by `as_completed` order). Both confirmed: `offsets_arr[:-1]` indexing is correct, `[::-1]` gives the intended descending-posterior order, posteriors are always finite (no NaN issue), and the downstream path (parquet write order, `collect_unmatched_sources`, `remove_duplicate_sources` keep-first, `create_unified_catalog`, Phase 3 set-based reconstruction) introduces no further count non-determinism once Site 1 is deterministic. Both flagged the unseeded parent RNG as the separate ±1-2 source — fixed here.
+
+### Files Modified
+- **lyra_main.py** (+54 / -4):
+  - ~line 72: new `_mix64()` helper
+  - ~line 3379: Site 1 lexsort with collision-resistant signature
+  - ~line 4953: Site 2 tuple tiebreaker in `resolve_overlapping_matches`
+  - ~line 4787: parent RNG seed in `run_lyra_pipeline`
+
+### Test Results (S82, reattach enabled)
+- **Reproducibility proven**: two consecutive runs produced byte-identical output — same 278,050 rows and identical SHA-256 over every cell of `lyra_catalog.parquet`. Match count locked at **73,341** both runs.
+- **Behavior preserved**: pre-change code (git-stashed original) on the same data/config gave 62,532 groups / 73,339 matches / 278,038 objects; post-change gave 62,532 groups / 73,341 matches / 278,050 objects. Spatial group count identical (confirms grouping untouched); +2 matches / +12 objects is within the noise envelope — the original is unseeded (one random draw of n(m)), the new version is locked to a fixed deterministic value.
+
 ## 2026-05-09 - Reattach: replace σ-asymmetry heuristic with single Mahalanobis-d<2 test (zones collapsed)
 
 ### Problem

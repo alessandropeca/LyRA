@@ -69,6 +69,21 @@ _FACTORIAL_CACHE = [factorial(i) for i in range(201)]
 ENCODE_SHIFT = 10**9
 
 
+def _mix64(x):
+    """SplitMix64 finalizer — deterministic 64-bit avalanche hash of int64 values.
+
+    Used to build a collision-resistant per-hypothesis signature for deterministic
+    tie-breaking in the global greedy assignment (so equal-posterior hypotheses sort
+    in a fixed, run-independent order rather than by parallel-worker arrival order).
+    Operates element-wise on a numpy int64 array via uint64 wraparound arithmetic.
+    """
+    z = x.astype(np.uint64)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    z = z ^ (z >> np.uint64(31))
+    return z
+
+
 # ================== UTILITY FUNCTIONS ==================
 def angular_separation(ra1, dec1, ra2, dec2):
     """
@@ -3362,7 +3377,23 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     # ── Phase 2: Greedy global assignment on lightweight data ──
     print("Solving global source assignment...")
-    sorted_indices = np.argsort(posteriors_arr)[::-1]
+    # Deterministic ordering: sort by posterior descending, breaking ties with a
+    # collision-resistant signature of each hypothesis's FULL encoded-id set. The
+    # binary accumulator is appended in non-deterministic worker-completion order,
+    # and ~half of production posteriors pile up at the exp(-700) clip floor (exact
+    # ties), so np.argsort alone resolved those ties by arrival order → run-to-run
+    # source-count drift. The signature is order-independent (XOR/sum reduceat over
+    # the per-hypothesis id span) so equal-posterior hypotheses get a fixed order
+    # regardless of arrival timing. Two independent reductions make a tie require a
+    # ~2^-128 double hash collision. Stays fully vectorized (no per-row Python).
+    if len(posteriors_arr) == 0:
+        sorted_indices = np.empty(0, dtype=np.intp)
+    else:
+        starts = offsets_arr[:-1]
+        mixed = _mix64(encoded_arr)
+        xor_sig = np.bitwise_xor.reduceat(mixed, starts)
+        sum_sig = np.add.reduceat(mixed, starts)
+        sorted_indices = np.lexsort((sum_sig, xor_sig, posteriors_arr))[::-1]
 
     selected_global_indices = []
     used_sources = set()
@@ -4777,7 +4808,16 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     
     start_time = time.time()
     source_dtype = create_source_dtype(config)
-    
+
+    # Reproducibility: seed the PARENT-process RNG before any sampling. The worker
+    # path (_generate_hypotheses_all_catalogs) already re-seeds per call, but the
+    # parent's q(m)/n(m) photometric sampling (random.sample / np.random.choice in
+    # Step 5) ran unseeded → ±1-2 run-to-run match drift. Seeding here makes those
+    # draws deterministic so two runs on identical input give identical results.
+    if 'random_seed' in config:
+        random.seed(config['random_seed'])
+        np.random.seed(config['random_seed'])
+
     # Step 1: Load catalogs
     print("\n1. Loading catalogs...")
     catalogs, log_conversions, log10_converted_columns = load_catalogs(config)
@@ -4937,8 +4977,18 @@ def resolve_overlapping_matches(all_matches):
     if not all_matches:
         return []
 
-    # Sort all matches by posterior probability (highest first)
-    sorted_matches = sorted(all_matches, key=lambda m: m.get('posterior_probability', 0), reverse=True)
+    # Sort all matches by posterior probability (highest first). Tie-break on the
+    # sorted (catalog_id, source_id) set — a unique, run-independent identifier for
+    # each match — so equal-posterior matches resolve in a fixed order rather than
+    # by the non-deterministic worker-completion order of the input list.
+    sorted_matches = sorted(
+        all_matches,
+        key=lambda m: (
+            m.get('posterior_probability', 0),
+            tuple(sorted((s['catalog_id'], s['source_id']) for s in m.get('sources', []))),
+        ),
+        reverse=True,
+    )
 
     # Greedy selection: iterate matches, skip any that share a source with an accepted match
     unique_matches = []
