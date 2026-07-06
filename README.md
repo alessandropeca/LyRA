@@ -113,6 +113,8 @@ odds  = B_n × B_phot / λ              dimensionless odds ratio
 P(H_i) = odds_i / (1 + Σ odds_j)     proper probability in [0,1]
 ```
 
+B_pos evaluated in radians is the Budavári & Szalay all-sky Bayes factor; the [Ω/(4π)]^(n-1) factor rescales its uniform position prior from the full sphere to the HEALPix pixel, consistent with λ being built from per-pixel densities. The odds (stored as `B_total`) are the **posterior odds** against the null — the 1/λ factor is the prior odds (prior match probability 1/(1+λ)). Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
+
 See `THEORY_GUIDE.md` for a detailed derivation and worked examples.
 
 ## Example Use Case

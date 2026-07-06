@@ -242,7 +242,7 @@ P(H_i | data) = odds_i / (1 + Σ_j odds_j)
 2. **B_phot**: Photometric Bayes factor (do colors/magnitudes make sense?)
 3. **λ**: Spurious association rate (how likely is this alignment by chance?)
 
-**Unit verification**: B_n is dimensionless (sr^-(n-1) × sr^(n-1) = 1), B_phot is dimensionless (ratio), λ is dimensionless (sr × sr^(n-1) × sr^(-n) = 1), so odds is dimensionless for all n.
+**Consistency check**: B_pos evaluated in radians is the Budavári & Szalay all-sky Bayes factor (uniform position prior over the sphere); the [Ω/(4π)]^(n-1) factor rescales that prior from the full sky to the HEALPix pixel, consistent with λ being built from per-pixel densities. B_phot is a likelihood ratio, and λ = Ω × geo × ∏ρ is a pure number (sr × sr^(n-1) × sr^(-n)), so the odds are dimensionless for all n.
 
 Let's examine each component:
 
@@ -260,15 +260,18 @@ Consider X-ray source at position (α₁, δ₁) with error σ₁ and optical so
 - (α₁, δ₁) = (α₀, δ₀) + noise₁
 - (α₂, δ₂) = (α₀, δ₀) + noise₂
 
-**Probability of observing separation ψ**:
+**Two-catalog positional Bayes factor** (the n=2 case of the general formula below):
 ```
-P(separation = ψ | same object) = (w₁w₂)/(w₁ + w₂) × exp(-w₁w₂ψ²/2(w₁ + w₂))
+B_pos = 2 × (w₁w₂)/(w₁ + w₂) × exp(-w₁w₂ψ²/2(w₁ + w₂))
+      = [2/(σ₁² + σ₂²)] × exp(-ψ²/2(σ₁² + σ₂²))
 ```
 
 Where:
 - w₁ = 1/σ₁² (weight = inverse variance)
 - w₂ = 1/σ₂² (weight = inverse variance)  
 - ψ = angular separation between sources
+
+**Caution**: this is the standard two-catalog Bayes factor of Budavári & Szalay (2008), **not** a Rayleigh distribution — a Rayleigh PDF carries a leading factor of ψ. The Rayleigh distribution describes the *separation distribution of true matches*, which is a different object.
 
 **If they're different objects**, separations are random according to spatial distribution.
 
@@ -285,15 +288,19 @@ B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2
 - **(∏wᵢ)/(∑wᵢ)**: Weight factor (higher for well-measured sources)
 - **exp(...)**: Exponential penalty for large separations
 
-**Units**: When weights w_i = 1/σ_i² are computed in **radians**, B_pos has units of sr^-(n-1). The chi-squared exponent is dimensionless (computed in any consistent unit — arcseconds are fine since they cancel in the ratio).
+#### Prior Rescaling to the Pixel Scale
 
-To make B_pos dimensionless, we multiply by the HEALPix pixel solid angle:
+With weights w_i = 1/σ_i² computed in **radians**, B_pos is the Budavári & Szalay (2008) **all-sky Bayes factor**: it implicitly assumes a uniform position prior over the full celestial sphere (4π sr). The chi-squared exponent is dimensionless (computed in any consistent unit — arcseconds are fine since they cancel in the ratio).
+
+LyRA builds the spurious rate λ from **per-pixel** source densities, so the position prior must be rescaled from the full sky to the HEALPix pixel:
 
 ```
 B_n = B_pos × [Ω/(4π)]^(n-1)
 
 where Ω = 4π / (12 × nside²)  is the pixel solid angle in steradians
 ```
+
+Note that [Ω/(4π)]^(n-1) is itself a pure number — it does not change units. Its role is to rescale the uniform position prior from the full sphere to the pixel, keeping B_n consistent with the per-pixel densities that enter λ.
 
 **Physical interpretation**:
 - **Compact groups of well-measured sources** → Large B_pos
@@ -504,6 +511,8 @@ odds_k = B_n_k × B_phot_k / λ_k
 
 where B_n is the dimensionless position Bayes factor, B_phot is the photometric Bayes factor, and λ is the spurious association rate. All three are dimensionless, so odds_k is dimensionless.
 
+**The 1/λ factor is the prior odds.** With prior match probability P_prior = 1/(1+λ) (reported as `prior` in the output), the prior odds are P_prior/(1−P_prior) = 1/λ. So odds_k = (Bayes factor) × (prior odds): odds_k is the **posterior odds** of H_k against the null hypothesis — not a pure Bayes factor. In the code and output it is stored as `B_total`. Evidence multiplies (only the logs add); B_total is never a sum of components.
+
 #### Final Posterior Formula
 
 ```
@@ -514,6 +523,10 @@ P(Hₖ | Data) = odds_k / (1 + ∑ᵢ odds_i)      # Match hypothesis k
 **Verification**: P(H₀) + ∑ P(Hₖ) = (1 + ∑ odds_i) / (1 + ∑ odds_i) = 1 ✓
 
 **Key property**: Since all odds are dimensionless, the posteriors are proper probabilities between 0 and 1 for any number of catalogs n ≥ 2.
+
+**Two related output quantities** (do not confuse them):
+- `match_probability` = odds_k / (1 + odds_k) — probability of H_k versus the **null alone**; group-independent. This is what the post-hoc acceptance filter tests.
+- `posterior_probability` = odds_k / (1 + ∑ᵢ odds_i) — **group-normalized** posterior over all competing hypotheses in the spatial group. This is what ranks hypotheses in the global greedy assignment.
 
 #### Numerical Implementation
 
@@ -670,7 +683,7 @@ def calculate_odds(hypotheses, config, photometric_distributions, pixel_densitie
         if n < 2:
             continue
 
-        # 1. Positional Bayes Factor (in radians → sr^-(n-1) units)
+        # 1. Positional Bayes Factor (radians → all-sky Bayes factor)
         sigmas_rad = np.array([np.radians(s['pos_error'] / 3600.0) for s in sources])
         weights = 1.0 / sigmas_rad**2  # rad^-2
 
@@ -682,7 +695,7 @@ def calculate_odds(hypotheses, config, photometric_distributions, pixel_densitie
         log_B_pos += 0.5 * (np.log(1/np.sum(weights)**2) - np.log(np.prod(sigmas_rad**4)))
         log_B_pos -= 0.5 * chi_squared
 
-        # B_n = B_pos × [Ω/(4π)]^(n-1) → dimensionless
+        # B_n = B_pos × [Ω/(4π)]^(n-1) → prior rescaled to the pixel
         log_B_n = log_B_pos + (n-1) * np.log(omega / (4 * np.pi))
 
         # Early termination
@@ -1250,8 +1263,8 @@ This guide has covered the complete theoretical foundation of Bayesian astronomi
 
 ### Mathematical Framework
 
-- **Positional Bayes Factor**: B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2) in sr^-(n-1)
-- **Dimensionless B_n**: B_n = B_pos × [Ω/(4π)]^(n-1) — dimensionless for all n
+- **Positional Bayes Factor**: B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2) — all-sky Bayes factor (radians)
+- **Pixel-rescaled B_n**: B_n = B_pos × [Ω/(4π)]^(n-1) — uniform position prior rescaled from the full sky to the HEALPix pixel
 - **Photometric Bayes Factor**: B_phot = ∏[q(mᵢ,mⱼ)/n(mᵢ,mⱼ)] — dimensionless
 - **Spurious Rate**: λ = Ω × geo × ∏ρᵢ — dimensionless
   - geo = [π × Σσ² × k²]^(n-1) / (n-1)! — geometric search volume in sr^(n-1)
