@@ -631,7 +631,31 @@ def load_catalogs(config: Dict) -> List[pd.DataFrame]:
         else:
             # Fixed value
             df['pos_error'] = pos_err
-        
+
+        # Sanitize invalid position errors (NaN/inf/<=0) ONCE at ingestion so
+        # every downstream consumer (B_pos, weighted-mean position, released
+        # pos_error) sees the same value. Zeros in input error columns mean
+        # "error not measured", not "perfect position" — without this guard
+        # they reach the inverse-variance weights as sigma=1e-10 and anchor
+        # merged positions to the worst-measured constituent.
+        # Fallback: median of the catalog's own valid errors (self-calibrating,
+        # right scale by construction); if the whole column is invalid, the
+        # catalog's angular resolution as a conservative last resort.
+        df['pos_error'] = pd.to_numeric(df['pos_error'], errors='coerce')
+        bad_pos = ~np.isfinite(df['pos_error']) | (df['pos_error'] <= 0)
+        if bad_pos.any():
+            valid_pos = df.loc[~bad_pos, 'pos_error']
+            if len(valid_pos) > 0:
+                pos_fallback = float(valid_pos.median())
+                fallback_desc = 'median of valid errors'
+            else:
+                pos_fallback = float(config['angular_resolutions'][i])
+                fallback_desc = 'catalog angular resolution'
+            print(f"  [warning] {int(bad_pos.sum())} invalid pos_error values "
+                  f"(NaN/inf/<=0) — replaced with {pos_fallback:.3g} arcsec "
+                  f"({fallback_desc})")
+            df.loc[bad_pos, 'pos_error'] = pos_fallback
+
         # Filter to keep only needed columns
         keep_cols = ['ra', 'dec', 'pos_error', 'catalog_id', 'source_id']
         if 'real_id' in df.columns:

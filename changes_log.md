@@ -1,5 +1,41 @@
 # LyRA v2.1 Changes Log
 
+## 2026-07-20 - Ingestion-time pos_error sanitization (NaN/inf/≤0 → median-of-valid fallback)
+
+### Problem
+Input position-error columns frequently encode "error not measured" as `0` (and sometimes NaN/inf). With no guard, these values propagate into the inverse-variance weights `w = 1/σ²`: the downstream σ clip turns a `0` into `σ ≈ 1e-10`, which the framework reads as a near-perfect position. In a weighted-mean merge this gives the unmeasured source overwhelming weight, anchoring the merged position to the *worst*-measured constituent — the exact opposite of the intended behavior. The issue was also diffuse: several downstream consumers (B_pos, the weighted-mean output position, the released `pos_error` column) each had to defend against bad σ on their own.
+
+### Solution (1 site, ~23 lines; no change to matching math, thresholds, or formulas)
+Sanitize `pos_error` **once at ingestion**, in `load_catalogs()` immediately after `pos_error` is populated (from a column or a fixed value), so every downstream consumer sees the same clean value:
+```python
+df['pos_error'] = pd.to_numeric(df['pos_error'], errors='coerce')
+bad_pos = ~np.isfinite(df['pos_error']) | (df['pos_error'] <= 0)
+if bad_pos.any():
+    valid_pos = df.loc[~bad_pos, 'pos_error']
+    if len(valid_pos) > 0:
+        pos_fallback = float(valid_pos.median())        # self-calibrating, right scale
+        fallback_desc = 'median of valid errors'
+    else:
+        pos_fallback = float(config['angular_resolutions'][i])  # conservative last resort
+        fallback_desc = 'catalog angular resolution'
+    print(f"  [warning] {int(bad_pos.sum())} invalid pos_error values "
+          f"(NaN/inf/<=0) — replaced with {pos_fallback:.3g} arcsec ({fallback_desc})")
+    df.loc[bad_pos, 'pos_error'] = pos_fallback
+```
+- **Fallback hierarchy**: median of the catalog's own valid errors (correct scale by construction, no external tuning); only if the *entire* column is invalid does it fall back to `config['angular_resolutions'][i]`.
+- **Warn-visible**: prints the count of replaced values and which fallback was used, so upstream data problems surface instead of being silently absorbed.
+
+### Files Modified
+- **lyra_main.py** (+25 / -1):
+  - lyra_main.py:635-657 — sanitization block in `load_catalogs()`, between `pos_error` assignment and the `keep_cols` filter.
+
+### Test Results (S82, reattach enabled)
+- The S82 catalogs contain no invalid `pos_error` values, so the guard does not fire — a **no-op on this dataset**. The `[warning]` line did not print.
+- Output byte-identical to the 2026-06-02 reproducibility baseline: 62,532 groups, 148,250 hypotheses, 3 hypotheses floored, **73,341 matches**, 278,050 objects. (Wall-clock 4m2s this run reflects machine load, not the change; the S82 metrics are exact.)
+
+### Docs
+- `THEORY_GUIDE.md` "Handling Missing Data → Position Errors" updated to describe the actual fallback (previously illustrative pseudocode referencing a non-existent `config['default_position_errors']`).
+
 ## 2026-06-02 - Full run-to-run reproducibility (deterministic tie-breaking + parent RNG seed)
 
 ### Problem

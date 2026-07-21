@@ -1137,17 +1137,31 @@ def calculate_photometric_bayes_factor_robust(sources, distributions):
 
 #### Position Errors
 
-When position errors are not provided, use catalog-typical values:
+Position errors drive the inverse-variance weights `w = 1/σ²`, so an invalid error
+value is dangerous: a `0` (commonly used in input catalogs to mean "error not
+measured") would be read as a *perfect* position and dominate a weighted-mean merge,
+pulling the combined position toward the worst-measured source. LyRA therefore
+sanitizes position errors **once at ingestion** (in `load_catalogs`), so every
+downstream consumer (B_pos, the weighted-mean output position, the released
+`pos_error`) sees the same clean value:
 
 ```python
-def estimate_position_error(source, config):
-    catalog_id = source['catalog_id']
-    if 'pos_error' in source and source['pos_error'] is not None:
-        return source['pos_error']
+# In load_catalogs(), right after pos_error is populated:
+df['pos_error'] = pd.to_numeric(df['pos_error'], errors='coerce')
+bad = ~np.isfinite(df['pos_error']) | (df['pos_error'] <= 0)   # NaN / inf / <= 0
+if bad.any():
+    valid = df.loc[~bad, 'pos_error']
+    if len(valid) > 0:
+        fallback = float(valid.median())              # catalog's own median error
     else:
-        # Use catalog default
-        return config['default_position_errors'][catalog_id]
+        fallback = float(config['angular_resolutions'][catalog_id])  # last resort
+    df.loc[bad, 'pos_error'] = fallback
 ```
+
+The fallback is the **median of that catalog's own valid errors** — self-calibrating
+and on the right scale by construction. Only if the entire column is invalid does it
+fall back to the catalog's angular resolution. The number of replaced values is logged
+so upstream data problems surface rather than being silently absorbed.
 
 ### Advanced Priors
 
