@@ -1,5 +1,34 @@
 # LyRA v2.1 Changes Log
 
+## 2026-09-01 - Repo sync: restored persist_hypothesis_source_ids and Option B' relative-probability normalization
+
+### Problem
+A working copy of `lyra_main.py`/`config.yaml` was pasted for review and found to differ from the committed repo versions. A systematic diff (after an initial spot-check missed one of the two gaps) found two features present in the pasted copy but absent from the repo:
+
+1. **`persist_hypothesis_source_ids`** (instrumentation only — no matching-result change): config key (default `true`) and the block in `run_budavari_comprehensive_matching` that writes `hypothesis_encoded_ids.bin` + `hypothesis_offsets.bin` + `hypothesis_ids_meta.json` next to `all_hypotheses.parquet`, preserving the hypothesis-level conflict graph for post-hoc analysis without a full re-run.
+2. **Conflict-set relative-probability normalization ("Option B')** — this one changes output. `posterior_probability` (used for the global greedy ranking) normalizes each hypothesis's odds against the *entire* spatial group's evidence, treating the group as mutually exclusive and exhaustive. It isn't: two hypotheses over disjoint source sets can both be true, and the greedy assignment does accept them jointly. The valid normalization for "is this hypothesis credible against what it actually competes with" sums only over hypotheses that share a source with it.
+
+### Solution
+- New `assign_conflict_relative_probabilities()` (lyra_main.py, before `calculate_budavari_posteriors_streaming`): sets `relative_probability` on each hypothesis via `P_tilde_j = O_j / (1 + Σ_{l: S_l ∩ S_j ≠ ∅} O_l)`, using a packed-bitword membership test so the conflict check for one hypothesis is a single vectorized pass. Called at the end of `calculate_budavari_posteriors_streaming`, right before the null-posterior computation. `posterior_probability` is deliberately kept as the greedy ranking key (ranking on the conflict-set-local `relative_probability` would make ranking non-monotone in the odds).
+- New parallel binary accumulator `relprob.bin` (written alongside `posteriors.bin` in `_accumulate`, read back as `relprob_arr` in Phase 2 of `run_budavari_comprehensive_matching`).
+- Gate 2 (`unsure_threshold` / close_call_set / UNSURE-tier flag) now tests `relprob_arr` instead of `posteriors_arr`. The greedy sort order itself is unchanged (still `posteriors_arr`-based), so the accepted match set is identical — only which sources get UNSURE-flagged, and each match's `quality_tier`, can shift.
+- `create_unified_catalog`'s `quality_tier` now derives from `relative_probability` (falls back to `posterior_probability` if absent). New output column `relative_prob`.
+- Isolated single-source hypotheses get `relative_probability: 1.0`.
+- `persist_hypothesis_source_ids` block inserted immediately after `encoded_arr`/`offsets_arr` are read back from the binary accumulator, wrapped in try/except so a disk-full failure warns rather than aborting a multi-hour run.
+
+### Files Modified
+- **config.yaml**: full rewrite to match the pasted version — the only functional diff was the missing `persist_hypothesis_source_ids: true` key + its documenting comment block.
+- **lyra_main.py** (+122 lines, 5069 → 5191): `assign_conflict_relative_probabilities()` (new function), call site in `calculate_budavari_posteriors_streaming`, `relprob_file`/`relprob_arr` accumulator plumbing and Gate 2 change in `run_budavari_comprehensive_matching`, `persist_hypothesis_source_ids` write block in the same function, `relative_probability: 1.0` on the isolated-hypothesis dict, `relative_prob` column + relative-probability-based `quality_tier` in `create_unified_catalog`.
+
+### Verification
+- `python3 -m py_compile lyra_main.py` — clean.
+- Swept ~15 distinctive markers across the whole file (mmap sharing classes, `_mix64`, Mahalanobis reattach, streaming/IPC-slim pipeline, LJF scheduling, etc.) to confirm no other drift beyond the two features above.
+- `config.yaml` re-validated standalone (per-catalog list lengths, numeric ranges) against the validator's rules without needing a full environment.
+- **S82 end-to-end run** (test-only overrides: `n_cpus: 8`, `save_plots: false` — the committed `config.yaml` itself was not touched for this): 62,532 groups, 148,250 hypotheses, 3 floored, **73,341 matches**, 278,050 objects — identical to the 2026-07-20 baseline, confirming neither restored feature changes which matches get accepted on this dataset. `hypothesis_ids_meta.json` reported 298,281 ids for 148,250 hypotheses, matching expectations. Output `relative_prob` column present and numerically distinct from `posterior_prob` on 67,741 of 73,341 matched rows.
+
+### Found but not fixed (unrelated pre-existing bug)
+`_plot_magnitude_distribution` (lyra_main.py ~4414) calls `plt.cm.get_cmap(cmap_name)`, removed in matplotlib ≥3.9 (replaced by `matplotlib.colormaps[name]`). Crashes any run with `save_plots: true` (the repo's `config.yaml` default) right after photometric distributions are computed, before the matching phase runs. Reproduces on the file exactly as pasted by the user — not introduced by this change. Flagged for a separate, explicitly-approved fix.
+
 ## 2026-07-20 - Ingestion-time pos_error sanitization (NaN/inf/≤0 → median-of-valid fallback)
 
 ### Problem

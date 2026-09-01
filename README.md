@@ -56,6 +56,7 @@ python lyra_main.py config.yaml
 | `lyra_catalog.parquet` | Unified catalog with matches and unmatched sources |
 | `all_hypotheses.parquet` | All evaluated hypotheses for statistical analysis |
 | `execution_log.txt` | Processing details and statistics |
+| `hypothesis_encoded_ids.bin` / `hypothesis_offsets.bin` / `hypothesis_ids_meta.json` | Row-aligned with `all_hypotheses.parquet`: the source IDs each hypothesis contains, for post-hoc conflict-set analysis. Written when `persist_hypothesis_source_ids: true` (default). |
 
 ### Quality Tiers
 
@@ -65,6 +66,8 @@ python lyra_main.py config.yaml
 | RELIABLE | Good match (posterior >= 0.5 or multi-catalog with p >= 0.1) |
 | POSSIBLE | Marginal 2-way match (posterior >= 0.1) |
 | UNSURE | Unmatched but had potential associations below threshold |
+
+`quality_tier` and the UNSURE flag are computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
 
 ## Configuration Options
 
@@ -88,6 +91,7 @@ python lyra_main.py config.yaml
 | `export_hypotheses_csv` | Export `all_hypotheses.csv` in addition to parquet (can be 100 GB+ for large runs) | follows `export_csv` |
 | `matching_chunk_size` | Spatial groups per chunk during matching (lower = less RAM) | `50000` |
 | `memory_guard_gb` | Minimum available RAM (GB) before graceful shutdown (Linux only) | `20.0` |
+| `persist_hypothesis_source_ids` | Write `hypothesis_encoded_ids.bin`/`hypothesis_offsets.bin`/`hypothesis_ids_meta.json` alongside `all_hypotheses.parquet`, preserving the hypothesis-level conflict graph for post-hoc analysis without a full re-run. Instrumentation only — cannot change any matching result. | `true` |
 | `random_seed` | Seed for all sampling; ensures byte-identical reproducible runs | `42` |
 
 > **Reproducibility note:** With `random_seed` set, two runs on the same input produce byte-identical output. Determinism is enforced in two places: (1) the global greedy match assignment breaks posterior ties with a collision-resistant signature of each hypothesis's full source-id set (rather than the non-deterministic parallel-worker completion order), and (2) both the parent and worker RNGs are seeded so the photometric q(m)/n(m) sampling is fixed. Without a `random_seed`, the photometric sampling varies run-to-run by ±1-2 matches.

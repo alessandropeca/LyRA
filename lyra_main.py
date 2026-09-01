@@ -2842,6 +2842,58 @@ def _build_group_arrays(spatial_group: List[Dict], config: Dict, pixel_id: int,
     }
 
 
+def assign_conflict_relative_probabilities(hypothesis_results: List[Dict]) -> None:
+    """Set `relative_probability` on each hypothesis, in place (Option B').
+
+        P_tilde_j = O_j / (1 + sum_{l : S_l & S_j != {}} O_l)
+
+    The denominator runs only over hypotheses that CONFLICT with H_j, i.e. share
+    at least one source, because only those are mutually exclusive with it. Two
+    hypotheses over disjoint source sets can both be true and must not be normalized
+    against one another.
+
+    Membership is packed into uint64 bit-words so the conflict test for one
+    hypothesis is a single vectorized pass over the whole group; cost is
+    O(n_hypotheses^2 / 64) word-ops per group, which is affordable because
+    groups are small (median 4 hypotheses; largest ~34k).
+
+    Non-finite or non-positive odds contribute 0 to the denominator, matching the
+    treatment elsewhere in this module.
+    """
+    n_h = len(hypothesis_results)
+    if not n_h:
+        return
+    src_index: Dict[Tuple[int, int], int] = {}
+    member = []
+    for r in hypothesis_results:
+        bits = []
+        for sc in r['sources']:
+            key = (int(sc['catalog_id']), int(sc['source_id']))
+            bi = src_index.get(key)
+            if bi is None:
+                bi = len(src_index)
+                src_index[key] = bi
+            bits.append(bi)
+        member.append(bits)
+
+    n_words = (len(src_index) + 63) // 64 or 1
+    bitmat = np.zeros((n_h, n_words), dtype=np.uint64)
+    for i, bits in enumerate(member):
+        for bi in bits:
+            bitmat[i, bi >> 6] |= np.uint64(1) << np.uint64(bi & 63)
+
+    odds = np.array([r.get('B_total', 0.0) for r in hypothesis_results],
+                    dtype=np.float64)
+    odds[~np.isfinite(odds)] = 0.0
+    odds[odds < 0.0] = 0.0
+
+    for i in range(n_h):
+        conflicts = np.any(np.bitwise_and(bitmat, bitmat[i]), axis=1)
+        denom = 1.0 + float(odds[conflicts].sum())
+        hypothesis_results[i]['relative_probability'] = (
+            float(odds[i] / denom) if denom > 0.0 else 0.0)
+
+
 def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: Dict,
                                         pixel_id: int,
                                         photometric_distributions: Dict,
@@ -2945,6 +2997,27 @@ def calculate_budavari_posteriors_streaming(spatial_group: List[Dict], config: D
         result['posterior_probability'] = np.exp(np.clip(log_posterior, -700, 0))
         result['log_posterior'] = log_posterior
         result['posterior_odds'] = result['B_total']
+
+    # ── Conflict-set normalization ("relative probability", Option B') ──────
+    # The evidence above sums over EVERY hypothesis in the group. That is the
+    # normalization for a mutually exclusive, exhaustive set, which this is not:
+    # two hypotheses over disjoint source sets can both be true, and the global
+    # assignment step below does accept them jointly. The valid denominator runs
+    # only over hypotheses that CONFLICT with H_j, i.e. share at least one source.
+    #
+    #     P_tilde_j = O_j / (1 + sum_{l : S_l & S_j != {}} O_l)
+    #
+    # This is a proper posterior when the conflict set is a clique (the common
+    # "several candidates competing for one source" case, and the configuration
+    # NWAY normalizes over); a local relative probability otherwise. It is what
+    # quality tiers and the UNSURE flag are computed from, and what is released.
+    #
+    # NOTE: posterior_probability above is deliberately RETAINED and remains the
+    # greedy ranking key. Ranking on P_tilde would be Option B, which is unsafe:
+    # each hypothesis gets its own denominator, so the ranking is no longer a
+    # monotone transform of the odds and a hypothesis that can never be accepted
+    # can still poison a good one's score. See eq10_validation/.
+    assign_conflict_relative_probabilities(hypothesis_results)
 
     # Null hypothesis posterior
     null_posterior = np.exp(-log_evidence)
@@ -3181,6 +3254,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     # Binary temp files for greedy selection — avoids growing Python lists in parent RAM
     accum_dir = tempfile.mkdtemp(prefix='lyra_accum_')
     posteriors_file = open(os.path.join(accum_dir, 'posteriors.bin'), 'wb')
+    relprob_file = open(os.path.join(accum_dir, 'relprob.bin'), 'wb')
     encoded_ids_file = open(os.path.join(accum_dir, 'encoded_ids.bin'), 'wb')
     offsets_file = open(os.path.join(accum_dir, 'offsets.bin'), 'wb')
     offsets_file.write(struct.pack('q', 0))  # initial offset = 0
@@ -3228,6 +3302,9 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
             # carry `_encoded_source_ids` (list of int64) directly — no need
             # to re-encode from source dicts.
             posteriors_file.write(struct.pack('d', hyp['posterior_probability']))
+            relprob_file.write(struct.pack(
+                'd', float(hyp.get('relative_probability',
+                                   hyp['posterior_probability']))))
             encoded_ids = hyp['_encoded_source_ids']
             for sid in encoded_ids:
                 encoded_ids_file.write(struct.pack('q', sid))
@@ -3351,6 +3428,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                     'prior': 1.0,
                     'B_total': 1.0,
                     'posterior_probability': 1.0,
+                    'relative_probability': 1.0,
                     'match_probability': 1.0,
                     'log_posterior': 0.0,
                     'posterior_odds': 1.0,
@@ -3372,7 +3450,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
         if executor is not None:
             executor.shutdown(wait=True)
         # Ensure binary accumulators are closed even on error
-        for f in (posteriors_file, encoded_ids_file, offsets_file):
+        for f in (posteriors_file, relprob_file, encoded_ids_file, offsets_file):
             if not f.closed:
                 f.close()
         # Flush and close parquet writer even on error
@@ -3392,8 +3470,43 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     # Read back binary accumulators as numpy arrays
     posteriors_arr = np.fromfile(os.path.join(accum_dir, 'posteriors.bin'), dtype=np.float64)
+    relprob_arr = np.fromfile(os.path.join(accum_dir, 'relprob.bin'), dtype=np.float64)
     encoded_arr = np.fromfile(os.path.join(accum_dir, 'encoded_ids.bin'), dtype=np.int64)
     offsets_arr = np.fromfile(os.path.join(accum_dir, 'offsets.bin'), dtype=np.int64)
+
+    # ── Persist per-hypothesis source IDs (instrumentation only; no logic change) ──
+    # Row-aligned with all_hypotheses.parquet: hypothesis i owns the encoded IDs
+    # encoded[offsets[i]:offsets[i+1]]. `_accumulate` appends to the binary
+    # accumulators and to the parquet write buffer in the same order, so parquet
+    # row i and slice i here are the same hypothesis.
+    # Decode with: catalog_id = sid // ENCODE_SHIFT, source_id = sid % ENCODE_SHIFT.
+    #
+    # Without this, the hypothesis-level conflict graph is destroyed at the end of
+    # the run (the accumulator dir is removed below), and post-hoc analyses that
+    # need it — conflict-set normalisation, exact partition marginals, the
+    # cross-group/pixel-boundary conflict audit — require a full re-run.
+    # Cost: ~5 GB on disk. Writes are wrapped so that a failure here (e.g. disk
+    # full) warns but never aborts a multi-hour run.
+    if config.get('persist_hypothesis_source_ids', True):
+        try:
+            encoded_arr.tofile(str(output_dir / 'hypothesis_encoded_ids.bin'))
+            offsets_arr.tofile(str(output_dir / 'hypothesis_offsets.bin'))
+            with open(output_dir / 'hypothesis_ids_meta.json', 'w') as _meta_f:
+                json.dump({
+                    'n_hypotheses': int(len(offsets_arr) - 1),
+                    'n_encoded_ids': int(len(encoded_arr)),
+                    'encode_shift': int(ENCODE_SHIFT),
+                    'dtype': 'int64',
+                    'row_aligned_with': 'all_hypotheses.parquet',
+                    'layout': 'hypothesis i owns encoded[offsets[i]:offsets[i+1]]',
+                    'decode': 'catalog_id = sid // encode_shift; source_id = sid % encode_shift',
+                }, _meta_f, indent=2)
+            print(f"Persisted hypothesis source IDs: {len(encoded_arr):,} ids for "
+                  f"{len(offsets_arr) - 1:,} hypotheses "
+                  f"({(encoded_arr.nbytes + offsets_arr.nbytes) / 1e9:.2f} GB)")
+        except Exception as _persist_err:
+            print(f"  WARNING: could not persist hypothesis source IDs: {_persist_err}")
+
     shutil.rmtree(accum_dir, ignore_errors=True)
 
     mem_mb = (posteriors_arr.nbytes + encoded_arr.nbytes + offsets_arr.nbytes) / 1e6
@@ -3431,11 +3544,14 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     for rank in range(len(sorted_indices)):
         idx = int(sorted_indices[rank])
-        posterior = posteriors_arr[idx]
+        # Gate 2 tests the conflict-set relative probability (Option B'); the
+        # SORT ORDER above still uses posteriors_arr, so the accepted match set
+        # is unchanged by this.
+        posterior = relprob_arr[idx] if idx < len(relprob_arr) else posteriors_arr[idx]
         start, end = int(offsets_arr[idx]), int(offsets_arr[idx + 1])
         src_ids = encoded_arr[start:end].tolist()
 
-        # Close call tracking (Gate 2): tests group-normalized posterior_probability.
+        # Close call tracking (Gate 2): tests the conflict-set relative probability.
         # Hypotheses with low posterior contribute their sources to close_call_set,
         # which downstream marks unmatched sources as UNSURE-tier.
         if posterior < unsure_threshold:
@@ -3450,7 +3566,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
         selected_global_indices.append(idx)
 
-    del posteriors_arr, sorted_indices, used_sources
+    del posteriors_arr, relprob_arr, sorted_indices, used_sources
     print(f"Selected {len(selected_global_indices)} matches after global assignment")
 
     # ── Phase 3: Reconstruct selected matches from binaries + cached catalogs ──
@@ -4295,7 +4411,7 @@ def _plot_magnitude_distribution(dist, cat1_id, cat2_id, dist_type, diag_dir):
                        extent=[dist['col1_bins'][0], dist['col1_bins'][-1],
                               dist['col2_bins'][0], dist['col2_bins'][-1]])
 
-    cmap_obj = plt.cm.get_cmap(cmap_name)
+    cmap_obj = matplotlib.colormaps[cmap_name]
     min_color = cmap_obj(0.0)
 
     xlabel = f"Catalog {cat1_id} Magnitude"
@@ -4603,8 +4719,11 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
         else:
             source_id_all = [int(s['source_id']) for s in sources_sorted]
 
-        # Assign quality tier based on posterior and n_way
-        posterior = match.get('posterior_probability')
+        # Assign quality tier from the conflict-set relative probability
+        # (Option B'). Falls back to posterior_probability only if the field is
+        # absent, e.g. when reading a catalog produced before this change.
+        posterior = match.get('relative_probability',
+                              match.get('posterior_probability'))
         n_way = match['n_catalogs']
         quality_tier = assign_quality_tier(posterior, n_way)
 
@@ -4620,6 +4739,8 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'max_separation_arcsec': match.get('max_separation', 0.0),
             'bayes_factor': match.get('B_total'),
             'posterior_prob': match.get('posterior_probability'),
+            'relative_prob': match.get('relative_probability',
+                                       match.get('posterior_probability')),
             'positional_bf': match.get('B_pos'),
             'photometric_bf': match.get('B_phot'),
             'density_prior': match.get('prior'),
@@ -4735,6 +4856,7 @@ def create_unified_catalog(matches: List[Dict], unmatched_sources: List[Dict], c
             'max_separation_arcsec': 0.0,
             'bayes_factor': None,
             'posterior_prob': None,
+            'relative_prob': None,
             'positional_bf': None,
             'photometric_bf': None,
             'density_prior': None,

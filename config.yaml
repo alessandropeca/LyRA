@@ -136,6 +136,16 @@ save_diagnostics: true
 save_plots: true
 export_csv: true                           # Export CSV copies alongside Parquet files
 export_hypotheses_csv: false               # Set false to skip all_hypotheses.csv (can be 100GB+ at scale)
+persist_hypothesis_source_ids: true        # Write hypothesis_encoded_ids.bin + hypothesis_offsets.bin
+                                           # (+ hypothesis_ids_meta.json) next to all_hypotheses.parquet.
+                                           # Row-aligned with that parquet; hypothesis i owns
+                                           # encoded[offsets[i]:offsets[i+1]]. Preserves the
+                                           # hypothesis-level conflict graph, which is otherwise
+                                           # destroyed when the accumulator dir is removed — needed for
+                                           # post-hoc conflict-set normalisation and exact partition
+                                           # marginals without a full re-run. Costs ~5 GB at AGN-DB
+                                           # scale (113M hypotheses). Instrumentation only: setting
+                                           # this true/false cannot change any matching result.
 
 # Source ID tracking in output
 use_catalog_ids: false                     # If true, use real catalog IDs in source_id_all column
