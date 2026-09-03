@@ -1,5 +1,34 @@
 # LyRA v2.1 Changes Log
 
+## 2026-09-03 - Gate 2 (UNSURE flag) made structural; `unsure_threshold` retired
+
+### Problem
+A newer working copy of `lyra_main.py` was pasted for review. Diffed against the committed repo version (`ef9a202`): the only functional difference is the UNSURE-flag rule.
+
+The old Gate 2 flagged a source as UNSURE when it appeared in **any** hypothesis whose `relative_probability` fell below `unsure_threshold` (1e-50 in the shipped config). That fires on sources sitting next to *hopeless* candidates, not on sources that nearly matched — close to uncorrelated with the label's own meaning. On the 2026-08-31 release it caught 259 of the 743 sources whose best evaluated hypothesis reached P_rel >= 0.5 and put the other 484 in the untiered (isolated) bucket.
+
+### Solution (lyra_main.py, 4 sites; no change to matching math or to which matches are accepted)
+- **Gate 2 is now structural and takes no threshold.** After the greedy loop in `run_budavari_comprehensive_matching`, `close_call_set` is built vectorized from the accumulators: every source that appears in at least one hypothesis of size >= 2 (`np.repeat(_sizes >= 2, _sizes)` mask over `encoded_arr`), minus the sources claimed by accepted hypotheses (`np.setdiff1d` against `used_sources`). Semantics: **UNSURE = at least one cross-catalog association was evaluated for this source and none was accepted**; untiered (isolated) = no counterpart was ever considered. New stdout line `UNSURE candidates (evaluated, no association accepted): N`.
+- Hypotheses of size 1 (isolated-group bookkeeping rows) are excluded from "evaluated" so they never make a source UNSURE.
+- The per-iteration `posterior`/`unsure_threshold` test and the `close_call_set.add(...)` block are removed from the greedy loop; the loop now does greedy conflict resolution only.
+- `relprob_arr = np.fromfile(...)` read-back dropped — nothing consumes it any more. `relprob.bin` is still **written** by `_accumulate` (accumulator plumbing left intact), and `relative_probability` still drives `quality_tier` and the `relative_prob` output column for matched rows.
+- Validator comment for `unsure_threshold` marked RETIRED (the key is still accepted and defaulted, so existing configs load unchanged — it is simply no longer read). `display_detailed_config` now prints `UNSURE flag: structural (evaluated but unmatched); no threshold`.
+
+### Files Modified
+- **lyra_main.py** (+12 lines, 5191 -> 5203): validator comment (~line 240), `display_detailed_config` print (~line 403), removed `relprob_arr` read (~line 3472), Gate 2 block in `run_budavari_comprehensive_matching` (~lines 3535-3580).
+- **README.md**: Quality Tiers table + the paragraph under it (UNSURE described as structural; isolated vs UNSURE distinction).
+- **claude.md**: quality-tier table, 2026-05-03 threshold-split bullet annotated RETIRED, new RECENT CHANGES entry, Last Updated line.
+
+### NOT taken from the pasted copy
+The paste still has `cmap_obj = plt.cm.get_cmap(cmap_name)` in `_plot_magnitude_distribution`; the repo fixed this to `matplotlib.colormaps[cmap_name]` in `ef9a202`. `plt.cm.get_cmap` was removed in matplotlib >= 3.9 and crashes any `save_plots: true` run (the local test env has matplotlib 3.11.1). The repo version is kept — the paste is based on a pre-fix snapshot of that line.
+
+### Verification
+- `python3 -m py_compile lyra_main.py` — clean.
+- Unit-tested the new vectorized Gate 2 in isolation (mixed 2-way / 3-way / single-source hypotheses + accepted set; empty-`offsets_arr` edge cases).
+- **S82 end-to-end, run twice on the same data/config — once with the patched file, once with `git show HEAD:lyra_main.py`** (test-only overrides `n_cpus: 8`, `save_plots: false`, `output_dir` redirected to a scratch dir; the committed `config.yaml` was not modified). Both runs: 62,532 groups, 148,250 hypotheses, 3 floored, 73,704 selected -> **73,341 matches**, 435 orphans reattached, **278,050 objects**. 3m41s (patched).
+- Output diff old vs new: **every column except `quality_tier` is identical**, and **no matched row changed tier**. UNSURE goes 4,598 -> 33,966; 30,090 previously-untiered unmatched sources become UNSURE.
+- Counter-direction observed: 722 rows go UNSURE -> untiered. These are sources of the 363 hypotheses that won greedy but were then dropped by `acceptance_threshold` (Gate 3) — they are in `used_sources`, so the new rule subtracts them, and they surface as unmatched-but-untiered. Behaviour inherited from the pasted design; flagged, not changed.
+
 ## 2026-09-01 - Repo sync: restored persist_hypothesis_source_ids and Option B' relative-probability normalization
 
 ### Problem

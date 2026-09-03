@@ -237,7 +237,7 @@ def load_and_validate_config(config_path: str) -> Dict:
         # Each defaults to posterior_probability_threshold (if set) or 0.05 fallback.
         # Splitting matters because the three gates test different metrics:
         #   - acceptance_threshold:  filters match_probability (group-independent) at Phase 3
-        #   - unsure_threshold:      filters posterior_probability (group-normalized) for close_call_set
+        #   - unsure_threshold:      RETIRED — the UNSURE flag is now structural (see Gate 2)
         #   - photo_skip_threshold:  filters posterior_pos_only (group-independent) for B_phot early-exit
         legacy_threshold = config.get('posterior_probability_threshold', 0.05)
         for new_key in ('acceptance_threshold', 'unsure_threshold', 'photo_skip_threshold'):
@@ -400,7 +400,7 @@ def display_detailed_config(config: Dict) -> bool:
     print(f"  • HEALPix nside: {config['healpix_nside']}")
     print(f"  • Search radius multiplier: {config['search_radius_multiplier']}")
     print(f"  • Acceptance threshold (Phase 3, match_probability): {config['acceptance_threshold']}")
-    print(f"  • UNSURE-flag threshold (close_call_set, posterior): {config['unsure_threshold']}")
+    print(f"  • UNSURE flag: structural (evaluated but unmatched); no threshold")
     print(f"  • Photo-skip threshold (B_phot early-exit, posterior_pos_only): {config['photo_skip_threshold']}")
     print(f"  • CPU cores: {config['n_cpus']}")
     print(f"  • Min Bayes factor threshold (B_pos early-exit): {config['min_bayes_factor_threshold']}")
@@ -3470,7 +3470,6 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     # Read back binary accumulators as numpy arrays
     posteriors_arr = np.fromfile(os.path.join(accum_dir, 'posteriors.bin'), dtype=np.float64)
-    relprob_arr = np.fromfile(os.path.join(accum_dir, 'relprob.bin'), dtype=np.float64)
     encoded_arr = np.fromfile(os.path.join(accum_dir, 'encoded_ids.bin'), dtype=np.int64)
     offsets_arr = np.fromfile(os.path.join(accum_dir, 'offsets.bin'), dtype=np.int64)
 
@@ -3534,29 +3533,15 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     selected_global_indices = []
     used_sources = set()
-    close_call_set = set()
-    # Gate 2 (UNSURE flag) and Gate 3 (acceptance) test different metrics, so they
-    # take separate threshold knobs. Both fall back to the legacy single-knob value
-    # when their dedicated key is absent — backwards compatible.
+    # Gate 3 (acceptance) filters match_probability at Phase 3. Gate 2 (the UNSURE
+    # flag) is now structural and takes no threshold — see after the loop.
     legacy_threshold = config.get('posterior_probability_threshold', 0.05)
-    unsure_threshold = config.get('unsure_threshold', legacy_threshold)
     acceptance_threshold = config.get('acceptance_threshold', legacy_threshold)
 
     for rank in range(len(sorted_indices)):
         idx = int(sorted_indices[rank])
-        # Gate 2 tests the conflict-set relative probability (Option B'); the
-        # SORT ORDER above still uses posteriors_arr, so the accepted match set
-        # is unchanged by this.
-        posterior = relprob_arr[idx] if idx < len(relprob_arr) else posteriors_arr[idx]
         start, end = int(offsets_arr[idx]), int(offsets_arr[idx + 1])
         src_ids = encoded_arr[start:end].tolist()
-
-        # Close call tracking (Gate 2): tests the conflict-set relative probability.
-        # Hypotheses with low posterior contribute their sources to close_call_set,
-        # which downstream marks unmatched sources as UNSURE-tier.
-        if posterior < unsure_threshold:
-            for sid in src_ids:
-                close_call_set.add((sid // ENCODE_SHIFT, sid % ENCODE_SHIFT))
 
         # Greedy conflict check (single-source hypotheses never conflict)
         if len(src_ids) > 1:
@@ -3566,7 +3551,34 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
         selected_global_indices.append(idx)
 
-    del posteriors_arr, relprob_arr, sorted_indices, used_sources
+    # ── Gate 2 (UNSURE flag) — STRUCTURAL, no threshold ──
+    # A single-catalog source is tiered UNSURE when at least one candidate
+    # association was evaluated for it and none was accepted; ISOLATED means no
+    # cross-catalog counterpart was ever considered. Both tiers are unmatched
+    # single-catalog sources; the label only records whether the matching looked.
+    #
+    # The previous rule fired when a source appeared in ANY hypothesis whose
+    # relative probability fell below `unsure_threshold` (1e-50 in practice), so
+    # it flagged sources sitting next to HOPELESS candidates rather than sources
+    # that nearly matched. Measured on the 2026-08-31 release, it caught 259 of
+    # the 743 sources whose best evaluated hypothesis reached P_rel >= 0.5 and
+    # put the other 484 in ISOLATED — close to uncorrelated with its own name.
+    #
+    # Restricted to hypotheses with >= 2 sources so that single-source bookkeeping
+    # hypotheses (isolated groups) never count as "evaluated".
+    _sizes = np.diff(offsets_arr)
+    _evaluated = np.unique(encoded_arr[np.repeat(_sizes >= 2, _sizes)])
+    if used_sources:
+        _matched = np.fromiter(used_sources, dtype=np.int64, count=len(used_sources))
+        _evaluated = np.setdiff1d(_evaluated, _matched, assume_unique=True)
+        del _matched
+    close_call_set = {(int(sid // ENCODE_SHIFT), int(sid % ENCODE_SHIFT))
+                      for sid in _evaluated}
+    print(f"UNSURE candidates (evaluated, no association accepted): "
+          f"{len(close_call_set):,}")
+    del _sizes, _evaluated
+
+    del posteriors_arr, sorted_indices, used_sources
     print(f"Selected {len(selected_global_indices)} matches after global assignment")
 
     # ── Phase 3: Reconstruct selected matches from binaries + cached catalogs ──

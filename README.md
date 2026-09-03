@@ -65,9 +65,9 @@ python lyra_main.py config.yaml
 | SECURE | High confidence (posterior >= 0.9 or multi-catalog with p >= 0.5) |
 | RELIABLE | Good match (posterior >= 0.5 or multi-catalog with p >= 0.1) |
 | POSSIBLE | Marginal 2-way match (posterior >= 0.1) |
-| UNSURE | Unmatched but had potential associations below threshold |
+| UNSURE | Unmatched, but at least one cross-catalog association was evaluated for it and none was accepted |
 
-`quality_tier` and the UNSURE flag are computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
+The UNSURE flag is **structural** — it carries no threshold. An unmatched single-catalog source is tiered UNSURE when it appeared in at least one multi-source hypothesis that the global assignment did not accept; an unmatched source with no `quality_tier` at all was never considered against any cross-catalog counterpart (isolated). `quality_tier` for matched rows is computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
 
 ## Configuration Options
 
