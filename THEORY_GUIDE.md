@@ -1,1324 +1,705 @@
-# The Complete Theory of Bayesian Astronomical Catalog Matching
+# The Theory of Bayesian Astronomical Catalog Matching
 
-*A comprehensive guide for students new to Bayesian statistics and multi-wavelength astronomy*
+*A guide to the statistical framework behind LyRA, for readers new to Bayesian
+inference or to multi-wavelength astronomy.*
+
+This document explains **why** the method works. It contains no source code; for
+usage and parameters see `README.md` and `config.yaml`.
 
 ---
 
 ## Table of Contents
 
-1. [Introduction: The Multi-Wavelength Universe](#introduction)
-2. [The Problem: Why Simple Matching Fails](#the-problem)
-3. [Bayesian Statistics: A Gentle Introduction](#bayesian-basics)
-4. [The Astronomical Matching Problem](#astronomical-matching)
-5. [The Mathematical Framework](#mathematical-framework)
-6. [Detailed Equation Derivations](#equation-derivations)
-7. [Implementation Strategy](#implementation)
-8. [Real-World Example](#example)
-9. [Advanced Topics](#advanced-topics)
+1. [Introduction: The Multi-Wavelength Universe](#1-introduction-the-multi-wavelength-universe)
+2. [Why Simple Matching Fails](#2-why-simple-matching-fails)
+3. [Bayesian Statistics: A Gentle Introduction](#3-bayesian-statistics-a-gentle-introduction)
+4. [The Matching Problem](#4-the-matching-problem)
+5. [The Mathematical Framework](#5-the-mathematical-framework)
+6. [Derivations](#6-derivations)
+7. [From Theory to Practice](#7-from-theory-to-practice)
+8. [A Worked Example](#8-a-worked-example)
+9. [Interpreting the Output](#9-interpreting-the-output)
+10. [Summary](#10-summary)
 
 ---
 
-## 1. Introduction: The Multi-Wavelength Universe {#introduction}
+## 1. Introduction: The Multi-Wavelength Universe
 
-### Why Multi-Wavelength Astronomy?
+Each wavelength reveals a different aspect of the same physical object:
 
-Imagine looking at a city at night. With your eyes alone, you see lights from windows and streetlights. But if you had X-ray vision, you'd see the electrical wiring inside buildings. With infrared vision, you'd see heat patterns. Each "wavelength" reveals different aspects of the same objects.
+- **X-rays**: hot gas, accreting black holes, stellar coronae, supernova remnants
+- **Optical**: stellar photospheres, galaxy structure, nebulae
+- **Infrared**: cool stars, dust, star-forming regions
+- **Radio**: magnetic fields, cold gas, pulsars
 
-**The same is true for astronomical objects:**
+Every survey produces its own catalog, in its own band, with its own astrometric
+precision. The central question of multi-wavelength astronomy is therefore:
 
-- **X-rays**: Reveal hot gas, black holes, stellar coronae, supernova remnants
-- **Optical**: Show stellar photospheres, galaxy structures, nebulae  
-- **Infrared**: Detect cool stars, dust, star formation regions
-- **Radio**: Map magnetic fields, cold gas, pulsars
+> **Which detections, in which catalogs, are the same physical object?**
 
-### The Challenge
-
-Each telescope survey detects sources in its own wavelength, creating separate catalogs:
-
-```
-X-ray Survey:    [Source A at 10h 30m, +40°], [Source B at 15h 45m, +60°], ...
-Optical Survey:  [Star 1 at 10h 30m, +40°], [Star 2 at 12h 15m, +25°], ...  
-IR Survey:       [Object α at 10h 30m, +40°], [Object β at 8h 20m, +15°], ...
-```
-
-**Question**: Which detections are the same physical object seen at different wavelengths?
-
-This is the **source matching problem** - the central challenge of multi-wavelength astronomy.
+This is the **source matching problem**, and it is the problem LyRA solves.
 
 ---
 
-## 2. The Problem: Why Simple Matching Fails {#the-problem}
+## 2. Why Simple Matching Fails
 
-### Naive Approach: "Closest Neighbor"
+The naive approach is to link each source to its nearest neighbour in another
+catalog whenever the separation is below some fixed radius. This breaks down for
+four reasons.
 
-**Simple idea**: Match each source to its closest neighbor in other catalogs.
+**Different angular resolutions.** X-ray telescopes localize sources to ~15″,
+optical telescopes to ~1″. A single global matching radius is simultaneously too
+tight for one catalog and far too loose for another. Position uncertainty is a
+property of each *measurement*, not of the survey pair.
 
-```python
-# Pseudo-code for naive matching
-for xray_source in xray_catalog:
-    closest_optical = find_closest(xray_source, optical_catalog)
-    if distance(xray_source, closest_optical) < threshold:
-        record_match(xray_source, closest_optical)
-```
+**Crowded fields.** Within 15″ of an X-ray position there may be three optical
+sources at 3″, 8″ and 12″. The nearest is not necessarily the counterpart —
+distance alone cannot rank them once measurement errors differ.
 
-### Why This Fails
+**Chance alignments.** In a field with 1000 optical sources per square degree,
+several sources fall within 15″ of *any* random position purely by accident. A
+match that looks convincing in isolation may be statistically unremarkable given
+how crowded the sky is at that position.
 
-#### Problem 1: Different Angular Resolutions
+**Multiple catalogs.** With N catalogs, one must consider not only pairs, but
+every 3-way, 4-way, … association. The number of candidate configurations grows
+combinatorially, and picking pairs greedily one catalog at a time gives results
+that depend on the order in which catalogs are processed.
 
-- **X-ray telescopes**: ~15" resolution (sources appear "fuzzy")  
-- **Optical telescopes**: ~1" resolution (sources appear "sharp")
-- **Radio telescopes**: 1-10" resolution (variable)
+What is needed is a framework that weights sources by their individual
+precision, returns probabilities rather than yes/no verdicts, evaluates all
+plausible configurations simultaneously, uses photometric information when it is
+available, and explicitly accounts for local source density.
 
-**Result**: Position uncertainties vary dramatically between catalogs.
-
-#### Problem 2: Crowded Fields
-
-In dense star fields, multiple sources lie within the matching radius:
-
-```
-X-ray Source A: Position (150.123°, +2.456°) ± 5"
-
-Nearby optical sources within 15":
-- Optical Source 1: (150.121°, +2.458°)  [3" away]
-- Optical Source 2: (150.125°, +2.454°)  [8" away]  
-- Optical Source 3: (150.118°, +2.461°)  [12" away]
-```
-
-**Which one is the real counterpart?** Simple distance doesn't tell us.
-
-#### Problem 3: Random Chance Alignments
-
-In a field with 1000 optical sources per square degree, approximately 3-5 sources will lie within 15" of any random position **by pure chance**.
-
-**Fundamental issue**: We need to distinguish **real physical associations** from **random chance alignments**.
-
-#### Problem 4: Multiple Catalog Matching
-
-With N catalogs, the complexity explodes:
-- 2 catalogs: N₁ × N₂ potential pairs
-- 3 catalogs: Need to consider 2-way AND 3-way matches
-- 4+ catalogs: Combinatorial explosion
-
-### The Need for Statistical Rigor
-
-We need a framework that:
-1. **Accounts for position uncertainties** in each catalog
-2. **Calculates probabilities** rather than binary yes/no decisions
-3. **Considers all possible matches** simultaneously  
-4. **Uses additional information** (colors, magnitudes) when available
-5. **Accounts for source density** (crowding effects)
-
-**Enter: Bayesian Statistics**
+That framework is Bayesian inference.
 
 ---
 
-## 3. Bayesian Statistics: A Gentle Introduction {#bayesian-basics}
+## 3. Bayesian Statistics: A Gentle Introduction
 
-### What is Bayesian Statistics?
+A frequentist asks: *how probable is this data, given a hypothesis?* A Bayesian
+asks the question we actually care about: *how probable is this hypothesis,
+given the data I observed?*
 
-**Classical (Frequentist) approach**: "What's the probability of seeing this data, given a hypothesis?"
-
-**Bayesian approach**: "What's the probability of a hypothesis being true, given the data I observed?"
-
-This is **exactly** what we want for source matching: *"What's the probability that these sources are physically associated, given their positions and properties?"*
-
-### Bayes' Theorem
-
-The fundamental equation of Bayesian statistics:
+**Bayes' theorem**:
 
 ```
 P(Hypothesis | Data) = P(Data | Hypothesis) × P(Hypothesis) / P(Data)
 ```
 
-**In English**: 
-- **P(Hypothesis | Data)**: Probability hypothesis is true given the data (**POSTERIOR**)
-- **P(Data | Hypothesis)**: Probability of observing data if hypothesis is true (**LIKELIHOOD**)
-- **P(Hypothesis)**: Prior belief about hypothesis before seeing data (**PRIOR**)
-- **P(Data)**: Total probability of observing the data (**EVIDENCE**)
+- **P(Hypothesis | Data)** — the **posterior**: what we want to know
+- **P(Data | Hypothesis)** — the **likelihood**: how well the hypothesis explains what we saw
+- **P(Hypothesis)** — the **prior**: what we believed beforehand
+- **P(Data)** — the **evidence**: a normalizing constant
 
-### Astronomical Example
+### The astronomical version
 
-**Hypothesis**: "X-ray source A and optical source B are the same object"  
-**Data**: "They are separated by 3 arcseconds"
+Take the hypothesis *"X-ray source A and optical source B are the same object"*
+and the data *"they are separated by 3 arcseconds"*:
 
-Using Bayes' theorem:
 ```
-P(Same object | 3" separation) = 
-    P(3" separation | Same object) × P(Same object) / P(3" separation)
+P(same object | 3″ separation) ∝ P(3″ separation | same object) × P(same object)
 ```
 
-**Breaking it down**:
-- **P(3" separation | Same object)**: If they're the same, how likely is 3" separation? (depends on position errors)
-- **P(Same object)**: Before seeing positions, how likely are they to be the same? (depends on source density)  
-- **P(3" separation)**: What's the total probability of any source being 3" away? (normalization)
+- The **likelihood** is set by the position uncertainties: if the two really are
+  one object, a 3″ offset is likely when errors are ~2″ and very unlikely when
+  they are ~0.1″.
+- The **prior** is set by source density: in a crowded field, any given pair is
+  *a priori* less likely to be physically associated, because there are so many
+  ways to be close by accident.
 
-### Multiple Competing Hypotheses
+Both ingredients are essential. Separation alone answers neither question.
 
-In real astronomy, we have multiple possible explanations:
+### Competing hypotheses
 
-- **H₀**: No matches (all sources are unrelated)
-- **H₁**: X-ray A matches Optical B  
-- **H₂**: X-ray A matches Optical C
-- **H₃**: X-ray A, Optical B, and IR D are all the same object
+Real fields admit several mutually exclusive explanations at once:
 
-We calculate P(Hᵢ | Data) for each hypothesis and pick the most probable.
+- **H₀**: nothing is associated — all sources are distinct objects
+- **H₁**: X-ray A ↔ Optical B
+- **H₂**: X-ray A ↔ Optical C
+- **H₃**: X-ray A ↔ Optical B ↔ Infrared D
+
+The framework evaluates every one of them and returns a probability for each,
+including for the null hypothesis H₀.
 
 ---
 
-## 4. The Astronomical Matching Problem {#astronomical-matching}
+## 4. The Matching Problem
 
-### Mathematical Setup
+### Setup
 
-Consider a spatial group of sources from different catalogs within a search radius:
-
-```
-Group contains:
-- X-ray sources: {X₁, X₂}  
-- Optical sources: {O₁, O₂, O₃}
-- Infrared sources: {I₁}
-```
-
-### Possible Match Hypotheses
-
-We generate **all possible cross-catalog combinations**:
-
-**2-way matches**:
-- H₁: X₁ ↔ O₁  
-- H₂: X₁ ↔ O₂
-- H₃: X₁ ↔ O₃
-- H₄: X₁ ↔ I₁
-- H₅: X₂ ↔ O₁
-- H₆: X₂ ↔ O₂  
-- H₇: X₂ ↔ O₃
-- H₈: X₂ ↔ I₁
-- H₉: O₁ ↔ I₁
-- H₁₀: O₂ ↔ I₁  
-- H₁₁: O₃ ↔ I₁
-
-**3-way matches**:
-- H₁₂: X₁ ↔ O₁ ↔ I₁
-- H₁₃: X₁ ↔ O₂ ↔ I₁
-- H₁₄: X₁ ↔ O₃ ↔ I₁  
-- H₁₅: X₂ ↔ O₁ ↔ I₁
-- H₁₆: X₂ ↔ O₂ ↔ I₁
-- H₁₇: X₂ ↔ O₃ ↔ I₁
-
-**Plus the null hypothesis**: H₀ (no matches)
-
-### The Bayesian Framework
-
-For each hypothesis Hₖ, we compute dimensionless **odds** and then posterior probabilities:
+Sources from different catalogs that lie close enough to be plausibly related
+are collected into a **spatial group**, for example:
 
 ```
-odds_k = B_n_k × B_phot_k / λ_k        (dimensionless)
-
-P(Hₖ | data) = odds_k / (1 + ∑ᵢ odds_i)   (proper probability)
+X-ray sources:    {X₁, X₂}
+Optical sources:  {O₁, O₂, O₃}
+Infrared sources: {I₁}
 ```
 
-Where:
-- **B_n**: Dimensionless positional Bayes factor (how well do positions agree?)
-- **B_phot**: Photometric Bayes factor (do colors/magnitudes support the match?)
-- **λ**: Spurious association rate (how likely is this alignment by chance?)
+### Enumerating hypotheses
+
+A hypothesis is a set of sources, **at most one per catalog**, asserted to be a
+single physical object. For the group above this gives eleven 2-way hypotheses
+(X₁↔O₁, X₁↔O₂, …, O₃↔I₁), six 3-way hypotheses (X₁↔O₁↔I₁, …), and the null
+hypothesis H₀ in which nothing is associated.
+
+Two points matter here and recur throughout:
+
+- **Subsets are hypotheses too.** X₁↔O₁ and X₁↔O₁↔I₁ are different, competing
+  physical claims. Both are evaluated; the data decide.
+- **Hypotheses may conflict or coexist.** Two hypotheses that share a source are
+  mutually exclusive — a source belongs to one object. Two hypotheses over
+  disjoint source sets can both be true simultaneously.
+
+### The quantity computed
+
+For each hypothesis H the framework computes dimensionless **odds** against the
+null, and converts them to probabilities:
+
+```
+odds_k = B_n,k × B_phot,k / λ_k
+
+P(H_k | data) = odds_k / (1 + Σ_i odds_i)
+```
+
+- **B_n** — positional Bayes factor: do the positions agree, given their errors?
+- **B_phot** — photometric Bayes factor: do the brightnesses and colours agree?
+- **λ** — spurious rate: how likely is an alignment this good purely by chance?
 
 ---
 
-## 5. The Mathematical Framework {#mathematical-framework}
-
-### Three Components of the Posterior
-
-The posterior for each hypothesis is computed from three dimensionless quantities:
+## 5. The Mathematical Framework
 
 ```
 odds = B_n × B_phot / λ
 
-where:
-  B_n = B_pos × [Ω/(4π)]^(n-1)    (dimensionless position Bayes factor)
-  λ   = Ω × geo × ∏ρ_i            (dimensionless spurious rate)
+  B_n = B_pos × [Ω/(4π)]^(n-1)     dimensionless position Bayes factor
+  λ   = Ω × geo × ∏ρ_i             dimensionless spurious rate
+  Ω   = 4π / (12 nside²)           HEALPix pixel solid angle (sr)
 
 P(H_i | data) = odds_i / (1 + Σ_j odds_j)
 ```
 
-1. **B_n**: Dimensionless positional Bayes factor (how well do positions agree?)
-2. **B_phot**: Photometric Bayes factor (do colors/magnitudes make sense?)
-3. **λ**: Spurious association rate (how likely is this alignment by chance?)
+All three components are pure numbers, so the odds — and hence the posteriors —
+are proper probabilities for any n ≥ 2. The unit bookkeeping is checked at the
+end of §5.3.
 
-**Consistency check**: B_pos evaluated in radians is the Budavári & Szalay all-sky Bayes factor (uniform position prior over the sphere); the [Ω/(4π)]^(n-1) factor rescales that prior from the full sky to the HEALPix pixel, consistent with λ being built from per-pixel densities. B_phot is a likelihood ratio, and λ = Ω × geo × ∏ρ is a pure number (sr × sr^(n-1) × sr^(-n)), so the odds are dimensionless for all n.
+### 5.1 The Positional Bayes Factor (B_pos)
 
-Let's examine each component:
+> *Given the position uncertainties, how likely is the observed configuration if
+> these sources are one object?*
 
-### 1. Positional Bayes Factor (B_pos)
+If n sources are the same object they share one true position, and each observed
+position is that truth plus measurement noise. The positions should therefore be
+mutually consistent **within their errors** — which is a different requirement
+from being close in absolute terms.
 
-**Question**: Given the position uncertainties, how likely is the observed spatial configuration if the sources are physically associated?
-
-**Key insight**: If sources are the same object, their positions should be consistent within measurement errors.
-
-#### For a 2-source match:
-
-Consider X-ray source at position (α₁, δ₁) with error σ₁ and optical source at (α₂, δ₂) with error σ₂.
-
-**If they're the same object**, they should have the same true position (α₀, δ₀). The observed positions are:
-- (α₁, δ₁) = (α₀, δ₀) + noise₁
-- (α₂, δ₂) = (α₀, δ₀) + noise₂
-
-**Two-catalog positional Bayes factor** (the n=2 case of the general formula below):
-```
-B_pos = 2 × (w₁w₂)/(w₁ + w₂) × exp(-w₁w₂ψ²/2(w₁ + w₂))
-      = [2/(σ₁² + σ₂²)] × exp(-ψ²/2(σ₁² + σ₂²))
-```
-
-Where:
-- w₁ = 1/σ₁² (weight = inverse variance)
-- w₂ = 1/σ₂² (weight = inverse variance)  
-- ψ = angular separation between sources
-
-**Caution**: this is the standard two-catalog Bayes factor of Budavári & Szalay (2008), **not** a Rayleigh distribution — a Rayleigh PDF carries a leading factor of ψ. The Rayleigh distribution describes the *separation distribution of true matches*, which is a different object.
-
-**If they're different objects**, separations are random according to spatial distribution.
-
-#### For N-source matches:
-
-The full **Budavári & Szalay (2008) formula**:
+**Two sources.** With inverse-variance weights w = 1/σ² and separation ψ:
 
 ```
-B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2∑wᵢ)
+B_pos = 2 × w₁w₂/(w₁ + w₂) × exp[ -w₁w₂ψ² / 2(w₁ + w₂) ]
+      = [2/(σ₁² + σ₂²)] × exp[ -ψ² / 2(σ₁² + σ₂²) ]
 ```
 
-**Breaking it down**:
-- **2^(n-1)**: Normalization factor for n sources
-- **(∏wᵢ)/(∑wᵢ)**: Weight factor (higher for well-measured sources)
-- **exp(...)**: Exponential penalty for large separations
+**Caution**: this is the two-catalog Bayes factor of Budavári & Szalay (2008),
+**not** a Rayleigh distribution. A Rayleigh PDF carries a leading factor of ψ
+and describes the *separation distribution of true matches* — a different
+object, easily confused with this one.
 
-#### Prior Rescaling to the Pixel Scale
+**n sources** — the general Budavári & Szalay (2008) formula:
 
-With weights w_i = 1/σ_i² computed in **radians**, B_pos is the Budavári & Szalay (2008) **all-sky Bayes factor**: it implicitly assumes a uniform position prior over the full celestial sphere (4π sr). The chi-squared exponent is dimensionless (computed in any consistent unit — arcseconds are fine since they cancel in the ratio).
+```
+B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp[ -∑_{i<j} wᵢwⱼψ²ᵢⱼ / 2∑wᵢ ]
+```
 
-LyRA builds the spurious rate λ from **per-pixel** source densities, so the position prior must be rescaled from the full sky to the HEALPix pixel:
+- **2^(n-1)** — multiplicity normalization for n sources
+- **(∏wᵢ)/(∑wᵢ)** — rewards precisely measured sources
+- **exp[…]** — the χ² penalty for positions that disagree
+
+Equivalently, in the covariance form used throughout the literature:
+
+```
+B_pos = 2^(n-1) × √[ det(Σ) / ∏ det(Vᵢ) ] × exp(-χ²/2)
+```
+
+where Vᵢ is the covariance of source i and Σ = (∑Vᵢ⁻¹)⁻¹ is the covariance of
+their weighted mean. For isotropic errors the two forms are identical.
+
+**Physical reading**: compact groups of well-measured sources give large B_pos;
+spread-out or poorly-measured groups give small B_pos. Because the dependence on
+separation is exponential, position errors matter far more than a linear
+intuition suggests.
+
+#### Prior rescaling to the pixel
+
+With weights evaluated in **radians**, B_pos is the Budavári & Szalay *all-sky*
+Bayes factor: it assumes the true position is uniformly distributed over the
+whole sphere (4π sr). LyRA builds its spurious rate from **per-pixel** source
+densities, so the position prior must be rescaled from the sphere to the pixel:
 
 ```
 B_n = B_pos × [Ω/(4π)]^(n-1)
-
-where Ω = 4π / (12 × nside²)  is the pixel solid angle in steradians
 ```
 
-Note that [Ω/(4π)]^(n-1) is itself a pure number — it does not change units. Its role is to rescale the uniform position prior from the full sphere to the pixel, keeping B_n consistent with the per-pixel densities that enter λ.
+The factor [Ω/(4π)]^(n-1) is itself a pure number — it changes no units. Its
+role is to put the position prior on the same footing as the densities entering
+λ. For n = 2 the pixel area cancels in the final odds, so results are
+independent of the chosen HEALPix resolution; for n ≥ 3 a residual Ω^(n-2)
+survives, correctly reflecting that a multi-way coincidence inside a small patch
+of sky is rarer than the same coincidence inside a large one.
 
-**Physical interpretation**:
-- **Compact groups of well-measured sources** → Large B_pos
-- **Spread-out groups or poorly-measured sources** → Small B_pos
-- **Exponential dependence** → Small position errors much more important than large ones
-- **For n=2**: Ω cancels in the final odds ratio (no pixel-size dependency)
-- **For n≥3**: Ω properly accounts for multi-way coincidence geometry
+### 5.2 The Photometric Bayes Factor (B_phot)
 
-### 2. Photometric Bayes Factor (B_phot)
+> *Do the brightnesses and colours support the association?*
 
-**Question**: Do the colors and magnitudes support the hypothesis that these are the same object?
+Two populations are modelled empirically from the catalogs themselves:
 
-#### The Two-Population Model
+- **q(m₁, m₂, …)** — the magnitude distribution of **real** counterparts
+- **n(m₁, m₂, …)** — the magnitude distribution of **chance** pairs
 
-We model two populations:
-- **q(m₁, m₂, ...)**: Magnitude distribution of **real multi-wavelength matches**
-- **n(m₁, m₂, ...)**: Magnitude distribution of **random source pairs**
-
-**Bayes factor**:
 ```
-B_phot = q(magnitudes) / n(magnitudes)
+B_phot = q(magnitudes) / n(magnitudes)          (one catalog pair)
+B_phot = ∏ q(mᵢ,mⱼ) / n(mᵢ,mⱼ)                  (over all catalog pairs)
 ```
 
-**For multi-source matches**:
-```
-B_phot = ∏[q(mᵢ, mⱼ) / n(mᵢ, mⱼ)]  for all catalog pairs (i,j)
-```
+q is estimated from pairs at small separations, where genuine counterparts
+dominate; n is estimated from the catalogs' marginal distributions, i.e. from
+pairings that carry no positional information. Reading the result:
 
-#### Building the Distributions
+- **B_phot > 1** — the colours look like a real multi-wavelength object
+- **B_phot < 1** — the colours look like an accidental pairing
+- **B_phot = 1** — no photometric information (missing magnitudes, or a flat
+  distribution); the hypothesis is then judged on position and density alone
 
-**Step 1**: Extract magnitude pairs from spatially-matched sources (small separations):
-```python
-q_distribution = histogram_of_magnitudes(spatially_close_pairs)
-```
+The effect is real and physical: genuine X-ray/optical counterparts occupy
+characteristic regions of colour space (X-ray-bright and optically blue for
+AGN, X-ray-bright and red for low-mass X-ray binaries), while random pairs show
+no such correlation.
 
-**Step 2**: Model random pairs using catalog marginal distributions:
-```python
-total_distribution = outer_product(catalog1_mags, catalog2_mags)  
-n_distribution = total_distribution - q_distribution
-```
+### 5.3 The Spurious Association Rate (λ)
 
-**Physical interpretation**:
-- **B_phot > 1**: Colors consistent with real multi-wavelength objects
-- **B_phot < 1**: Colors more consistent with chance alignment
-- **B_phot = 1**: No photometric information (missing data or flat prior)
-
-#### Example: X-ray + Optical Colors
-
-Real X-ray/optical matches show specific color patterns:
-- **X-ray bright + optically blue**: Active galactic nuclei  
-- **X-ray bright + optically red**: Low-mass X-ray binaries
-- **X-ray faint + any optical**: Stellar coronae
-
-Random pairs show no correlation between X-ray flux and optical color.
-
-### 3. Spurious Association Rate (λ)
-
-**Question**: How likely is it that n sources from different catalogs would align by pure chance?
-
-#### The Dimensionless Spurious Rate
-
-The spurious rate λ quantifies the expected number of chance n-way alignments within the search volume. It is computed as:
+> *How often would n unrelated sources line up this well by pure chance?*
 
 ```
 λ = Ω × geo × ∏ρᵢ
+
+  Ω    = 4π/(12 nside²)                          pixel solid angle (sr)
+  geo  = [π × Σσᵢ² × k²]^(n-1) / (n-1)!          search volume (sr^(n-1))
+  ∏ρᵢ  = product of local per-catalog densities  (sr^(-n))
+  σᵢ   in radians;  k = search radius multiplier
 ```
 
-**Where**:
-- **Ω = 4π/(12 × nside²)**: HEALPix pixel solid angle (steradians)
-- **geo = [π × Σσᵢ² × k²]^(n-1) / (n-1)!**: Geometric search volume factor (sr^(n-1))
-- **∏ρᵢ**: Product of local source densities from all n catalogs (sr^(-n))
-- **σᵢ**: Position errors in radians
-- **k**: Search radius multiplier (default: 3.0σ)
-
-**Unit check**: sr × sr^(n-1) × sr^(-n) = 1 (dimensionless for all n)
-
-#### Physical Interpretation
+**Unit check**: sr × sr^(n-1) × sr^(-n) = 1 — dimensionless for every n.
 
 | Quantity | Meaning |
 |----------|---------|
-| **geo** | Size of the positional search volume where n sources could align |
-| **∏ρᵢ** | Joint probability density of finding one source from each catalog |
-| **Ω** | Local survey area (pixel solid angle) |
-| **λ << 1** | Chance alignments are rare → matches likely real |
-| **λ >> 1** | Field is crowded → spurious matches dominate |
+| **geo** | The positional volume within which n sources could align |
+| **∏ρᵢ** | Density of opportunities to find one source from each catalog |
+| **Ω** | The local sky area over which densities are measured |
+| **λ ≪ 1** | Chance alignments are rare here — a good match is meaningful |
+| **λ ≫ 1** | The field is crowded — good-looking alignments are expected |
 
-The factorial (n-1)! in the geometric factor accounts for the fact that the ordering of associations doesn't matter.
+The (n-1)! divisor accounts for the fact that the ordering of the associated
+sources carries no meaning.
 
-#### How It Enters the Posterior
+λ enters the odds as a divisor, so it acts as the **prior**: with prior match
+probability P_prior = 1/(1+λ), the prior odds are exactly 1/λ. Positional and
+photometric evidence must overcome it. When B_n × B_phot > λ the association is
+favoured; when it is smaller, chance is the better explanation.
 
-The spurious rate appears in the denominator of the odds ratio:
+**B_n and λ answer different questions.** B_n asks *"do these particular
+positions agree?"*, using separations and errors. λ asks *"could an agreement
+like this happen here by accident?"*, using densities, errors and area. Neither
+is sufficient alone — §8 shows the same positions yielding opposite conclusions
+in two different density regimes.
 
-```
-odds = B_n × B_phot / λ
-```
-
-- **B_n > λ**: Positional evidence outweighs chance alignment → odds > 1 → likely match
-- **B_n < λ**: Chance alignment more likely → odds < 1 → likely spurious
-
-#### Example Calculation
-
-For X-ray (σ=1.84"), VHS (σ=0.1"), SPIES (σ=0.5") at nside=512:
-
-```
-σ_rad = [8.92e-6, 4.85e-7, 2.42e-6] radians
-Σσ² = 8.58e-11 rad²
-k = 3.0
-
-geo = [π × 8.58e-11 × 9]^2 / 2! = 2.93e-18 sr²
-∏ρ = ρ_X × ρ_VHS × ρ_SPIES  (sources/sr³)
-Ω = 4π/(12 × 512²) = 3.99e-6 sr
-
-λ = Ω × geo × ∏ρ  (dimensionless)
-```
-
-#### Behavior at Different n
-
-**For n=2**: Ω cancels in the odds ratio B_n/λ — the posterior depends only on positional evidence relative to local density, with no pixel-size dependency.
-
-**For n≥3**: Ω does NOT cancel. The Ω^(n-2) residual properly reflects that multi-way coincidences in smaller sky areas are more significant — a 3-way alignment within a tiny pixel is much less likely to be spurious than in a large pixel.
-
-#### Literature Support
-
-- **Pineau et al. (2017, A&A, 597, A89, Eq. 74)**: Geometric factor derivation
-- **Budavári & Szalay (2008, ApJ, 679, 301)**: Bayesian framework with pixel solid angle
-- **Sutherland & Saunders (1992, MNRAS, 259, 413)**: Likelihood ratio methodology
-
-#### Relationship to B_pos
-
-The spurious rate λ and positional Bayes factor B_n are **independent but complementary**:
-
-| Component | Uses | Measures |
-|-----------|------|----------|
-| **B_n** | Separations ψ, errors σ | Do these specific sources agree in position? |
-| **λ** | Densities ρ, errors σ, pixel area Ω | How likely is ANY chance alignment here? |
-
-B_n asks "do these positions match?", while λ asks "could this happen by accident?"
+**References**: Pineau et al. (2017, A&A, 597, A89, Eq. 74) for the geometric
+factor; Budavári & Szalay (2008, ApJ, 679, 301) for the Bayesian framework;
+Sutherland & Saunders (1992, MNRAS, 259, 413) for the likelihood-ratio method.
 
 ---
 
-## 6. Detailed Equation Derivations {#equation-derivations}
+## 6. Derivations
 
-### Derivation of Positional Bayes Factor
+### 6.1 The positional Bayes factor
 
-#### Starting Point: Maximum Likelihood Estimation
-
-If n sources are the same object, they share a common true position (α₀, δ₀). Each observed position follows a 2D Gaussian:
-
-```
-P(αᵢ, δᵢ | α₀, δ₀) = (wᵢ/2π) × exp(-wᵢ/2 × [(αᵢ-α₀)² + (δᵢ-δ₀)²])
-```
-
-For small angles, (αᵢ-α₀)² + (δᵢ-δ₀)² ≈ ψᵢ₀² (angular separation squared).
-
-#### Maximum Likelihood Position
-
-The best estimate of the true position is the **weighted mean**:
+If n sources are one object, they share a true position (α₀, δ₀), and each
+observed position follows a 2-D Gaussian:
 
 ```
-α₀ = (∑ wᵢαᵢ)/(∑ wᵢ)
-δ₀ = (∑ wᵢδᵢ)/(∑ wᵢ)  
+P(αᵢ, δᵢ | α₀, δ₀) = (wᵢ/2π) × exp[ -wᵢ/2 × ψ²ᵢ₀ ]
 ```
 
-#### Likelihood of Observed Configuration
-
-Substituting the ML position back, the full Gaussian likelihood is:
-
-```
-P(all positions | same object) = (2π)^(-(n-1)/2) × (∏wᵢ)^(1/2) × (∑wᵢ)^(-(n-1)/2) ×
-                                  exp(-1/2 ∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ/(∑wᵢ))
-```
-
-This is the mathematically rigorous result from marginalizing over the true 2D position.
-
-#### Published Budavári & Szalay (2008) Formula
-
-After normalization against the null hypothesis and simplification, the **published practical formula** is:
+where ψᵢ₀ is the separation from the true position. The best estimate of that
+unknown position is the **inverse-variance weighted mean**:
 
 ```
-B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp(-∑ᵢ<ⱼ wᵢwⱼψ²ᵢⱼ / 2∑wᵢ)
+α₀ = (∑ wᵢαᵢ)/(∑ wᵢ)          δ₀ = (∑ wᵢδᵢ)/(∑ wᵢ)
 ```
 
-**Reference**:
-- Budavári & Szalay 2008, ApJ, 679, 301 (original paper)
-- Pineau et al. 2017, A&A, 597, A89, Eq. 65 (independent verification)
+*(In practice the RA mean must be computed circularly, via
+arctan2(∑w sin α, ∑w cos α), or groups straddling α = 0° are mishandled.
+Declination weights carry a cos δ factor, since a given angular offset spans
+more degrees of RA near the poles.)*
 
-**Differences from full likelihood**:
-- Uses **2^(n-1)** instead of (2π)^(-(n-1)/2) (equivalent for hypothesis testing)
-- Uses **(∏wᵢ)/(∑wᵢ)** instead of fractional exponents (simplified form)
-- This is a χ² test with 2(n-1) degrees of freedom, not strict Bayesian evidence
-
-**Key insights from derivation**:
-1. **Weighted mean** is the optimal position estimator
-2. **Exponential penalty** comes from Gaussian error model
-3. **Weight factors** reflect confidence in each measurement
-4. **2^(n-1) factor** accounts for 2 degrees of freedom per catalog pair
-5. **Formula is dimensionless**: ψ and σ can be in any units as long as they match
-
-### Derivation of Posterior Probabilities
-
-#### Model Comparison Framework
-
-We have competing hypotheses H₀, H₁, H₂, ... for each spatial group. For each match hypothesis H_k, we compute dimensionless odds:
+Marginalizing over that unknown true position and normalizing against the null
+hypothesis gives the published result:
 
 ```
-odds_k = B_n_k × B_phot_k / λ_k
+B_pos = 2^(n-1) × (∏wᵢ)/(∑wᵢ) × exp[ -∑_{i<j} wᵢwⱼψ²ᵢⱼ / 2∑wᵢ ]
 ```
 
-where B_n is the dimensionless position Bayes factor, B_phot is the photometric Bayes factor, and λ is the spurious association rate. All three are dimensionless, so odds_k is dimensionless.
+The exponent is the χ² of the configuration about its weighted mean, with
+2(n-1) degrees of freedom — 2 per source, minus the 2 spent estimating the
+common position.
 
-**The 1/λ factor is the prior odds.** With prior match probability P_prior = 1/(1+λ) (reported as `prior` in the output), the prior odds are P_prior/(1−P_prior) = 1/λ. So odds_k = (Bayes factor) × (prior odds): odds_k is the **posterior odds** of H_k against the null hypothesis — not a pure Bayes factor. In the code and output it is stored as `B_total`. Evidence multiplies (only the logs add); B_total is never a sum of components.
+**What the derivation teaches**:
 
-#### Final Posterior Formula
+1. The weighted mean is the optimal position estimator, and the χ² is measured
+   about it.
+2. The exponential penalty is a direct consequence of the Gaussian error model.
+3. Weights encode confidence: a 0.1″ source constrains the association far more
+   than a 15″ source.
+4. The 2^(n-1) factor accounts for 2 degrees of freedom per additional source.
+5. **Units**: the χ² exponent is unit-free — separations and errors may be in
+   any consistent unit. The prefactor (∏wᵢ)/(∑wᵢ) is **not** unit-free: it
+   carries sr^-(n-1). Weights must therefore be evaluated in radians for B_pos
+   to be the all-sky Bayes factor that the [Ω/(4π)]^(n-1) rescaling assumes.
 
-```
-P(H₀ | Data) = 1 / (1 + ∑ᵢ odds_i)           # Null hypothesis (no matches)
-P(Hₖ | Data) = odds_k / (1 + ∑ᵢ odds_i)      # Match hypothesis k
-```
+### 6.2 Posterior probabilities
 
-**Verification**: P(H₀) + ∑ P(Hₖ) = (1 + ∑ odds_i) / (1 + ∑ odds_i) = 1 ✓
-
-**Key property**: Since all odds are dimensionless, the posteriors are proper probabilities between 0 and 1 for any number of catalogs n ≥ 2.
-
-**Two related output quantities** (do not confuse them):
-- `match_probability` = odds_k / (1 + odds_k) — probability of H_k versus the **null alone**; group-independent. This is what the post-hoc acceptance filter tests.
-- `posterior_probability` = odds_k / (1 + ∑ᵢ odds_i) — **group-normalized** posterior over all competing hypotheses in the spatial group. This is what ranks hypotheses in the global greedy assignment.
-
-#### Numerical Implementation
-
-In practice, odds can span many orders of magnitude. The log-sum-exp trick provides numerical stability:
+For each hypothesis:
 
 ```
-log_evidence = log(1 + ∑ exp(log_odds_i))
-
-# Stable computation:
-max_log = max(log_odds_i)
-log_evidence = max_log + log(exp(-max_log) + ∑ exp(log_odds_i - max_log))
-
-log P(Hₖ) = log_odds_k - log_evidence
+odds_k = B_n,k × B_phot,k / λ_k
 ```
+
+Since prior odds = 1/λ, this product is the **posterior odds** of H_k against
+the null — a Bayes factor multiplied by a prior, not a Bayes factor by itself.
+Evidence combines multiplicatively; only in log space does it add.
+
+Treating the hypotheses as mutually exclusive alternatives to the null:
+
+```
+P(H₀ | data) = 1 / (1 + ∑ᵢ odds_i)
+P(H_k | data) = odds_k / (1 + ∑ᵢ odds_i)
+```
+
+which sums to unity by construction.
+
+**Two related quantities, easily confused:**
+
+| Quantity | Definition | Property |
+|----------|------------|----------|
+| **match probability** | odds_k / (1 + odds_k) | H_k versus the **null alone**; independent of what else is in the group |
+| **posterior probability** | odds_k / (1 + ∑ᵢ odds_i) | H_k versus the null **and every competing hypothesis** in the group |
+
+The distinction matters. A perfectly good association placed in a group that
+also contains one overwhelming hypothesis will have a high match probability but
+a suppressed posterior probability, because the normalization is dominated by
+its neighbour. Acceptance decisions should therefore use the group-independent
+match probability; ranking of competing claims should use the posterior.
+
+A third variant is useful when hypotheses overlap only partially. Normalizing a
+hypothesis's odds against **only those hypotheses it conflicts with** — those
+sharing at least one source — rather than against the whole group gives a
+**conflict-set relative probability**. This is the more faithful quantity for
+judging match quality, since two hypotheses over disjoint sources are not
+competitors at all and should not dilute one another.
+
+### 6.3 Numerical stability
+
+Odds routinely span hundreds of orders of magnitude, far outside floating-point
+range. Every computation is therefore done in log space, and the normalization
+uses the log-sum-exp identity:
+
+```
+log(∑ exp xᵢ) = x_max + log ∑ exp(xᵢ - x_max)
+```
+
+which keeps every exponential argument ≤ 0. The same care is needed for the
+determinant prefactor: for large n with sub-arcsecond errors, forming ∏σ⁴
+directly underflows to zero, so it is accumulated as 4∑log σ instead.
 
 ---
 
-## 7. Implementation Strategy {#implementation}
+## 7. From Theory to Practice
 
-### Spatial Organization
+The framework above is exact but, applied naively, intractable. Four practical
+components make it computable at survey scale.
 
-#### Step 1: HEALPix Pixelization  
-Divide the sky into equal-area pixels for efficient processing:
+### 7.1 Spatial organization
 
-```python
-import healpy as hp
-pixels = hp.ang2pix(nside=512, theta=dec, phi=ra)
+The sky is divided into equal-area **HEALPix** pixels, which makes processing
+parallel (pixels are independent), makes densities local (each pixel supplies
+its own ρᵢ for λ), and bounds memory.
+
+Sources near a pixel edge would otherwise lose counterparts that fall just over
+the boundary, so each pixel is processed together with a **buffer zone** drawn
+from its neighbours.
+
+Within a pixel, sources are linked into **spatial groups** by connected
+components over cross-catalog pairs closer than a per-pair search radius:
+
+```
+r_AB = k × √(σ_A² + σ_B²)
 ```
 
-Benefits:
-- **Parallel processing**: Each pixel independent
-- **Local density calculation**: Accurate priors  
-- **Memory efficiency**: Process one pixel at a time
+Using a per-pair radius rather than one global radius is important: a single
+poorly-localized catalog would otherwise impose its own large radius on every
+other pair and inflate groups enormously. Only same-object pairs are linked;
+same-catalog links are excluded so that chains of sources within one catalog
+cannot merge unrelated groups.
 
-#### Step 2: Boundary Buffer Zones
+Connected components can still grow too large in dense regions. Oversized
+components are split by agglomerative clustering on the **error-weighted**
+distance
 
-Sources near pixel edges need special handling:
-
-```python
-def get_pixel_with_buffer(pixel_id, sources, healpix_surface, search_radius):
-    extended_sources = list(pixel_sources)
-    neighbors = hp.get_all_neighbours(nside, pixel_id)
-    
-    for neighbor_pixel in neighbors:
-        for neighbor_source in healpix_surface[neighbor_pixel]:
-            for current_source in pixel_sources:
-                if angular_separation(current_source, neighbor_source) <= search_radius:
-                    extended_sources.append(neighbor_source)
-                    break
-    return extended_sources
+```
+d_eff(i,j) = θ_ij / √(σᵢ² + σⱼ²)
 ```
 
-#### Step 3: Spatial Grouping
+so that precise sources must be genuinely close to stay together while
+imprecise ones may be further apart. The criterion is symmetric — no catalog is
+privileged as the "primary".
 
-Within each pixel, form groups of sources within search radius:
+### 7.2 Generating hypotheses
 
-```python
-from sklearn.neighbors import BallTree
+For a small group, every valid combination is enumerated exhaustively. This is
+exact and is used whenever the group is below a configurable size.
 
-def form_spatial_groups(sources, search_radius):
-    coords = np.radians([[s['ra'], s['dec']] for s in sources])
-    tree = BallTree(coords, metric='haversine')
+For larger groups, complete enumeration is impossible: with N catalogs and k
+candidates each, the count grows as k^(N-1) — for 100 catalogs and k = 6 this is
+astronomically beyond reach. LyRA therefore builds hypotheses **incrementally**,
+turning O(k^N) into roughly O(N × k):
 
-    # Find cross-catalog neighbors only
-    adjacency = build_cross_catalog_adjacency(tree, sources, search_radius)
-    groups = connected_components(adjacency)
+1. **Harvest** — for each anchor source, collect the top few candidates from
+   every other catalog.
+2. **Grow** — add candidates one at a time, each time choosing the one that most
+   increases log B_pos, and stop when no addition increases it. Termination is
+   thus decided by the evidence itself, not by an arbitrary cap.
+3. **Refine** — attempt swaps of members for alternatives, accepting only
+   improvements, for a bounded number of passes.
+4. **Deduplicate** — hypotheses grown from different anchors frequently converge
+   on the same source set; identical sets are kept once, retaining the best
+   score.
 
-    return groups
+Two details are needed for correctness rather than speed. Candidates must be
+harvested by more than plain distance, because a precisely-measured source
+slightly further away can contribute more evidence than a poorly-measured
+nearer one — the two are ranked differently by distance than by B_pos. And every
+**intermediate** hypothesis along the growth path is emitted, not just the final
+one: a tight sub-cluster that is only a waypoint on the way to a looser bundle
+must be able to compete on its own, or it is lost entirely when the larger
+bundle is rejected.
+
+Greedy growth is a good approximation because positional information is
+**submodular** — each additional catalog adds less than the last:
+
+```
+I(S ∪ {c}) - I(S) ≤ I(T ∪ {c}) - I(T)     for T ⊆ S
 ```
 
-#### Step 4: Component Splitting for Oversized Groups
+The catalogs contributing the most evidence are therefore added first, and the
+tail of the ranking rarely changes the outcome.
 
-When connected components exceed a maximum extent (e.g., 112.5"), they are split using **agglomerative clustering** with error-weighted distances:
+### 7.3 Global assignment
 
-**Error-Weighted Distance**:
+Posterior probabilities are computed per group, but the final catalog must be
+globally consistent: **a source may belong to at most one match**. Hypotheses
+are ranked by posterior probability and accepted greedily, skipping any whose
+sources are already claimed. Accepted matches then pass an acceptance threshold
+on the group-independent match probability.
+
+Ties must be broken deterministically. In production a large fraction of
+hypotheses sit at the numerical floor with exactly equal scores, so ranking by
+score alone would leave the outcome dependent on the order in which parallel
+workers happened to finish. Ranking therefore falls back to a signature of the
+hypothesis's own source set, which is a property of the data rather than of the
+schedule, making runs exactly reproducible.
+
+### 7.4 A known limit of the framework
+
+The model assumes catalogs are **statistically independent**. That assumption
+fails for catalogs sharing astrometric heritage — a survey and a re-reduction of
+it, or several products derived from the same mission — whose positions can
+agree to microarcseconds not because the framework's evidence is strong but
+because the measurement is literally the same one.
+
+It also strains for extreme error asymmetry. Because the B_pos prefactor is
+dominated by the *worst* error in the set, a source with a 5′ uncertainty
+contributes so little positional evidence that a hypothesis including it can
+score below the same hypothesis without it — the loosely-localized source is
+then dropped even when it sits sub-arcsecond from the others. The framework is
+not wrong here: the positional evidence really is weak. But the *empirical*
+probability of two unrelated sources landing within a fraction of an arcsecond
+is minuscule at any realistic density, and that is knowledge the marginal
+density prior λ does not encode.
+
+Both cases are handled outside the Bayesian machinery rather than by distorting
+it: a floor for shared-astrometry duplicates, and an optional post-hoc pass that
+reattaches such sources when their normalized separation
+
 ```
-d_eff(i,j) = θ_ij / √(σ_i² + σ_j²)
-```
-
-Where:
-- θ_ij = angular separation between sources i and j
-- σ_i, σ_j = position errors of the sources
-
-This ensures sources with compatible position errors stay together regardless of their catalog origin.
-
-```python
-from scipy.cluster.hierarchy import linkage, fcluster
-
-def split_component_by_clustering(sources, max_extent):
-    # Compute error-weighted pairwise distances
-    distances = compute_error_weighted_distances(sources)
-
-    # Agglomerative clustering with complete linkage
-    Z = linkage(distances, method='complete')
-
-    # Cut tree at threshold (in sigma units)
-    labels = fcluster(Z, t=sigma_threshold, criterion='distance')
-
-    return group_by_labels(sources, labels)
-```
-
-**Key properties**:
-- **Symmetric**: No primary catalog - all sources treated equally
-- **Error-aware**: High-precision sources cluster tightly, low-precision sources can span larger distances
-- **Spatially coherent**: Nearby sources stay together (unlike graph-traversal methods)
-
-### Hypothesis Generation
-
-For each spatial group, generate all possible match combinations:
-
-```python
-from itertools import combinations, product
-
-def generate_all_hypotheses(spatial_group):
-    # Group sources by catalog
-    catalog_sources = defaultdict(list)
-    for source in spatial_group:
-        catalog_sources[source['catalog_id']].append(source)
-    
-    hypotheses = []
-    catalog_ids = list(catalog_sources.keys())
-    
-    # Generate k-way matches for k = 2, 3, ..., n_catalogs
-    for k in range(2, len(catalog_ids) + 1):
-        for catalog_combination in combinations(catalog_ids, k):
-            source_lists = [catalog_sources[cat] for cat in catalog_combination]
-            
-            # All possible source selections from chosen catalogs
-            for source_tuple in product(*source_lists):
-                hypothesis = {
-                    'sources': list(source_tuple),
-                    'catalogs': list(catalog_combination),
-                    'type': f'{k}-way_match'
-                }
-                hypotheses.append(hypothesis)
-    
-    return hypotheses
+d = separation / √(σ_a² + σ_b²)
 ```
 
-### Odds Calculation
-
-#### Efficient Vectorized Implementation
-
-```python
-def calculate_odds(hypotheses, config, photometric_distributions, pixel_densities):
-    nside = config['healpix_nside']
-    omega = 4 * np.pi / (12 * nside**2)  # Pixel solid angle (sr)
-    results = []
-
-    for hypothesis in hypotheses:
-        sources = hypothesis['sources']
-        n = len(sources)
-
-        if n < 2:
-            continue
-
-        # 1. Positional Bayes Factor (radians → all-sky Bayes factor)
-        sigmas_rad = np.array([np.radians(s['pos_error'] / 3600.0) for s in sources])
-        weights = 1.0 / sigmas_rad**2  # rad^-2
-
-        # Chi-squared (dimensionless — can use arcseconds)
-        chi_squared = compute_chi_squared(sources)
-
-        # B_pos in sr^-(n-1)
-        log_B_pos = (n-1) * np.log(2)
-        log_B_pos += 0.5 * (np.log(1/np.sum(weights)**2) - np.log(np.prod(sigmas_rad**4)))
-        log_B_pos -= 0.5 * chi_squared
-
-        # B_n = B_pos × [Ω/(4π)]^(n-1) → prior rescaled to the pixel
-        log_B_n = log_B_pos + (n-1) * np.log(omega / (4 * np.pi))
-
-        # Early termination
-        if np.exp(log_B_pos) < config['min_bayes_factor_threshold']:
-            continue
-
-        # 2. Photometric Bayes Factor (dimensionless)
-        B_phot = calculate_photometric_bayes_factor(sources, photometric_distributions)
-
-        # 3. Spurious Rate λ = Ω × geo × ∏ρ (dimensionless)
-        sigma_rad_list = [np.radians(s['pos_error'] / 3600.0) for s in sources]
-        sum_sigma_sq = sum(s**2 for s in sigma_rad_list)
-        k = config['search_radius_multiplier']
-        geo = (np.pi * sum_sigma_sq * k**2)**(n-1) / factorial(n-1)
-
-        pixel_id = sources[0]['pixel']
-        densities = [pixel_densities[pixel_id][s['catalog_id']] for s in sources]
-        rho_product = np.prod(densities)
-
-        lambda_spur = omega * geo * rho_product
-
-        # 4. Dimensionless odds = B_n × B_phot / λ
-        log_odds = log_B_n + np.log(max(B_phot, 1e-300)) - np.log(max(lambda_spur, 1e-300))
-        odds = np.exp(np.clip(log_odds, -700, 700))
-
-        results.append({
-            **hypothesis,
-            'B_pos': np.exp(log_B_pos),
-            'B_phot': B_phot,
-            'lambda_spur': lambda_spur,
-            'odds': odds  # Stored as B_total for posterior computation
-        })
-
-    return results
-```
-
-### Global Assignment Problem
-
-Resolve conflicts where multiple hypotheses claim the same source:
-
-```python
-def solve_global_assignment(all_hypotheses):
-    # Calculate posterior probabilities within each group
-    # B_total stores dimensionless odds for each hypothesis
-    groups = group_hypotheses_by_spatial_group(all_hypotheses)
-
-    for group_hypotheses in groups:
-        total_odds = sum(h['B_total'] for h in group_hypotheses)
-        for h in group_hypotheses:
-            h['posterior_probability'] = h['B_total'] / (1 + total_odds)
-    
-    # Sort globally by posterior probability
-    all_hypotheses.sort(key=lambda h: h['posterior_probability'], reverse=True)
-    
-    # Greedy selection ensuring no source appears twice
-    selected = []
-    used_sources = set()
-    
-    for hypothesis in all_hypotheses:
-        source_ids = {(s['catalog_id'], s['source_id']) for s in hypothesis['sources']}
-        
-        if not (source_ids & used_sources):  # No conflicts
-            hypothesis['globally_selected'] = True
-            selected.append(hypothesis)
-            used_sources.update(source_ids)
-        else:
-            hypothesis['globally_selected'] = False
-    
-    return selected
-```
+falls below a small threshold and exactly one candidate match qualifies. This is
+the framework's own χ² test applied after the fact (χ² = d²), bounded by a hard
+separation ceiling beyond which it never fires. The results record which
+associations came from this override, so framework-derived and domain-derived
+matches can always be separated in analysis.
 
 ---
 
-## 8. Real-World Example {#example}
+## 8. A Worked Example
 
-### Sample Data
+Three sources in one spatial group:
 
-Consider a spatial group containing:
+| Source | RA | Dec | σ | Photometry |
+|--------|-----|-----|-----|------------|
+| X-ray | 150.123° | +2.456° | 2.0″ | F = 1.2×10⁻¹⁴ erg cm⁻² s⁻¹ |
+| Optical | 150.125° | +2.459° | 0.5″ | r = 19.3 |
+| Infrared | 150.121° | +2.454° | 1.0″ | K = 17.8 |
 
-```
-X-ray Source:    RA=150.123°, Dec=+2.456°, Error=2.0", Flux=1.2e-14 erg/cm²/s
-Optical Source:  RA=150.125°, Dec=+2.459°, Error=0.5", r_mag=19.3
-IR Source:       RA=150.121°, Dec=+2.454°, Error=1.0", K_mag=17.8
-```
+Pairwise separations: X–O = 3.7″, X–I = 2.8″, O–I = 4.2″.
 
-### Step-by-Step Calculation
+Four hypotheses compete (plus the null): the three pairs, and the 3-way
+association. Take nside = 512 (Ω = 3.99×10⁻⁶ sr), k = 3.0, and photometric
+Bayes factors of 2.5 (X–O), 1.8 (X–I) and 3.2 (O–I).
 
-#### 1. Generate Hypotheses
+### Positional evidence
 
-```
-H₁: X-ray ↔ Optical        (2-way match)
-H₂: X-ray ↔ IR            (2-way match)
-H₃: Optical ↔ IR          (2-way match)  
-H₄: X-ray ↔ Optical ↔ IR  (3-way match)
-```
+The χ² is computed about the weighted mean; weights are evaluated in radians so
+that B_pos is the all-sky Bayes factor, then rescaled to the pixel.
 
-#### 2. Calculate Separations
+| Hypothesis | n | χ² | B_pos (sr^-(n-1)) | B_n |
+|------------|---|-----|-------------------|-----|
+| H₁ X+O | 2 | 3.22 | 4.00×10⁹ | 1.27×10³ |
+| H₂ X+I | 2 | 1.57 | 7.77×10⁹ | 2.47×10³ |
+| H₃ O+I | 2 | 14.11 | 5.87×10⁷ | 1.87×10¹ |
+| H₄ X+O+I | 3 | 16.42 | 3.75×10¹⁷ | 3.79×10⁴ |
 
-```
-X-ray to Optical: 3.7"
-X-ray to IR:      2.8"  
-Optical to IR:    4.2"
-```
+Note H₃: the optical and infrared sources are the two most precisely measured,
+so their 4.2″ separation is by far the hardest to explain — the largest χ² of
+the three pairs, despite being an unremarkable distance in absolute terms. This
+is exactly the discrimination a fixed matching radius cannot provide.
 
-#### 3. Calculate B_pos for Each Hypothesis
+### Density decides the answer
 
-**H₁ (X-ray ↔ Optical)**:
-```
-w₁ = 1/(2.0")² = 0.25 arcsec⁻²
-w₂ = 1/(0.5")² = 4.0 arcsec⁻²
-ψ₁₂ = 3.7" = 3.7/206265 = 1.79×10⁻⁵ radians
+Now the same positions in two different fields. Only the densities change.
 
-B_pos = 2¹ × (0.25×4.0)/(0.25+4.0) × exp(-0.25×4.0×(1.79×10⁻⁵)²/2(0.25+4.0))
-      = 2 × 1.0/4.25 × exp(-3.07×10⁻¹¹)  
-      = 2 × 0.235 × 1.0
-      = 0.47
-```
+**A deep field** — 10³ X-ray, 2×10⁵ optical, 10⁵ infrared sources per deg²:
 
-**H₂ (X-ray ↔ IR)**:
-```
-w₁ = 1/(2.0")² = 0.25 arcsec⁻²  
-w₃ = 1/(1.0")² = 1.0 arcsec⁻²
-ψ₁₃ = 2.8" = 1.36×10⁻⁵ radians
+| Hypothesis | λ | odds | P(H) |
+|------------|-----|------|------|
+| H₁ X+O | 24.3 | 1.3×10² | 0.004 |
+| H₂ X+I | 14.3 | 3.1×10² | 0.010 |
+| H₃ O+I | 7.2×10² | 0.08 | 0.000 |
+| **H₄ X+O+I** | 17.2 | **3.2×10⁴** | **0.986** |
+| H₀ (null) | — | — | 0.000 |
 
-B_pos = 2¹ × (0.25×1.0)/(0.25+1.0) × exp(-0.25×1.0×(1.36×10⁻⁵)²/2(0.25+1.0))
-      = 2 × 0.25/1.25 × exp(-1.85×10⁻¹¹)
-      = 2 × 0.2 × 1.0  
-      = 0.40
-```
+**A crowded field** — every density 50× higher, everything else identical:
 
-**H₃ (Optical ↔ IR)**:
-```
-w₂ = 4.0 arcsec⁻²
-w₃ = 1.0 arcsec⁻²  
-ψ₂₃ = 4.2" = 2.04×10⁻⁵ radians
+| Hypothesis | λ | odds | P(H) |
+|------------|-----|------|------|
+| H₁ X+O | 6.1×10⁴ | 0.05 | 0.037 |
+| H₂ X+I | 3.6×10⁴ | 0.12 | 0.087 |
+| H₃ O+I | 1.8×10⁶ | 3×10⁻⁵ | 0.000 |
+| H₄ X+O+I | 2.2×10⁶ | 0.25 | 0.177 |
+| **H₀ (null)** | — | — | **0.699** |
 
-B_pos = 2¹ × (4.0×1.0)/(4.0+1.0) × exp(-4.0×1.0×(2.04×10⁻⁵)²/2(4.0+1.0))
-      = 2 × 4.0/5.0 × exp(-3.33×10⁻¹¹)
-      = 2 × 0.8 × 1.0
-      = 1.60
-```
+### Reading the result
 
-**H₄ (X-ray ↔ Optical ↔ IR)** - 3-way match:
-```
-n = 3, so normalization = 2²  = 4
+In the deep field the 3-way association is overwhelming (98.6%). Its B_pos is
+not the largest per source — the 3-way χ² is the highest of the four — but a
+chance triple alignment is so much rarer than a chance pair that the ratio
+B_n/λ still favours it decisively. This is why 3-way and higher matches are
+intrinsically more trustworthy than 2-way ones.
 
-Weights: w₁=0.25, w₂=4.0, w₃=1.0
-Weight factor: (0.25×4.0×1.0)/(0.25+4.0+1.0) = 1.0/5.25 = 0.19
+In the crowded field the *same measurements* now most likely mean nothing: the
+null hypothesis takes 70% of the probability. Nothing about the positions
+changed; only the number of ways to be coincidentally close did.
 
-Pairwise separations:
-ψ₁₂ = 3.7", ψ₁₃ = 2.8", ψ₂₃ = 4.2"
-
-Exponential term:
-= exp(-(0.25×4.0×(3.7")² + 0.25×1.0×(2.8")² + 4.0×1.0×(4.2")²)/(2×5.25))
-= exp(-(13.69 + 1.96 + 70.56)/(10.5))
-= exp(-8.21)  
-= 2.7×10⁻⁴
-
-B_pos = 4 × 0.19 × 2.7×10⁻⁴ = 2.1×10⁻⁴
-```
-
-#### 4. Compute Dimensionless B_n and Spurious Rate λ
-
-Using nside=512: Ω = 4π/(12×512²) = 3.99×10⁻⁶ sr
-
-For each hypothesis, B_n = B_pos × [Ω/(4π)]^(n-1):
-```
-H₁ (2-way): B_n = 0.47 × (3.18×10⁻⁷)¹ = 1.49×10⁻⁷
-H₂ (2-way): B_n = 0.40 × (3.18×10⁻⁷)¹ = 1.27×10⁻⁷
-H₃ (2-way): B_n = 1.60 × (3.18×10⁻⁷)¹ = 5.09×10⁻⁷
-H₄ (3-way): B_n = 2.1×10⁻⁴ × (3.18×10⁻⁷)² = 2.1×10⁻¹⁷
-```
-
-Spurious rates λ = Ω × geo × ∏ρ (depend on local density and positional errors):
-```
-Assume typical values:
-H₁: λ = 1.2×10⁻⁸     (X-ray × Optical densities)
-H₂: λ = 8.0×10⁻⁹     (X-ray × IR densities)
-H₃: λ = 5.0×10⁻⁸     (Optical × IR densities)
-H₄: λ = 3.0×10⁻¹⁸    (X-ray × Optical × IR densities)
-```
-
-#### 5. Add Photometric Evidence and Compute Odds
-
-Assume B_phot values: 2.5 (X-ray/Opt), 1.8 (X-ray/IR), 3.2 (Opt/IR)
-
-```
-odds = B_n × B_phot / λ
-
-H₁: odds = 1.49×10⁻⁷ × 2.5 / 1.2×10⁻⁸ = 31.0
-H₂: odds = 1.27×10⁻⁷ × 1.8 / 8.0×10⁻⁹ = 28.6
-H₃: odds = 5.09×10⁻⁷ × 3.2 / 5.0×10⁻⁸ = 32.6
-H₄: odds = 2.1×10⁻¹⁷ × (2.5×1.8×3.2) / 3.0×10⁻¹⁸ = 101
-```
-
-All odds are dimensionless ✓
-
-#### 6. Calculate Posterior Probabilities
-
-```
-Sum of odds = 31.0 + 28.6 + 32.6 + 101 = 193.2
-
-P(H₀|data) = 1/(1 + 193.2) = 0.005  (0.5% chance no matches)
-P(H₁|data) = 31.0/(1 + 193.2) = 0.160  (16% chance X-ray↔Optical)
-P(H₂|data) = 28.6/(1 + 193.2) = 0.147  (15% chance X-ray↔IR)
-P(H₃|data) = 32.6/(1 + 193.2) = 0.168  (17% chance Optical↔IR)
-P(H₄|data) = 101/(1 + 193.2) = 0.520  (52% chance 3-way match)
-```
-
-Verification: 0.005 + 0.160 + 0.147 + 0.168 + 0.520 = 1.0 ✓
-
-#### 7. Interpretation
-
-**Result**: The most likely scenario is the **3-way match** (52%), followed by the individual 2-way pairings (15-17% each).
-
-**Why?**:
-- **3-way match has highest odds**: Although B_n is smallest, λ is also much smaller (three-way chance alignments are very rare), making the ratio favorable
-- **2-way matches compete**: Each has comparable odds, reflecting genuine positional proximity
-- **Null hypothesis is very unlikely** (0.5%): With three sources this close, at least some match is almost certain
-
-**Scientific conclusion**: This group most likely contains a single astrophysical source detected in X-ray, optical, and infrared. The posteriors are proper probabilities that sum to 1.
+No fixed matching radius can reproduce this behaviour — which is the entire
+argument for the Bayesian treatment.
 
 ---
 
-## 9. Advanced Topics {#advanced-topics}
-
-### Computational Optimizations
-
-#### Early Termination
-
-Many hypotheses have extremely low Bayes factors. Implement thresholds:
-
-```python
-if B_pos < min_threshold:
-    return {'B_total': 0.0}  # Skip — B_pos too small for meaningful odds
-
-# Compute dimensionless B_n and spurious rate
-B_n = B_pos * (omega / (4 * np.pi))**(n-1)
-lambda_spur = calculate_spurious_rate(sources, pixel_id, config, ...)
-odds_pos = B_n / lambda_spur
-
-if odds_pos / (odds_pos + 1.0) < posterior_threshold * 0.1:
-    return {'B_total': odds_pos}  # Even strong photometry won't help
-
-# Only compute expensive B_phot for promising hypotheses
-B_phot = calculate_photometric_bayes_factor(sources, distributions)
-odds = B_n * B_phot / lambda_spur
-```
-
-#### Vectorized Distance Calculations
-
-For large hypothesis batches:
-
-```python
-def calculate_separation_matrix_vectorized(coordinates):
-    """Calculate all pairwise separations simultaneously."""
-    n = len(coordinates)
-    coords_rad = np.radians(coordinates)
-    
-    # Broadcasting to compute all pairs at once  
-    lat1, lon1 = coords_rad[:, np.newaxis, :]  # Shape (n, 1, 2)
-    lat2, lon2 = coords_rad[np.newaxis, :, :]  # Shape (1, n, 2)
-    
-    # Vectorized haversine formula
-    dlat, dlon = lat2 - lat1, lon2 - lon1  
-    a = np.sin(dlat/2)**2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon/2)**2
-    c = 2 * np.arcsin(np.sqrt(a))
-    
-    return c * 180/np.pi * 3600  # Convert to arcseconds
-```
-
-#### Parallel Processing
-
-Process HEALPix pixels independently:
-
-```python  
-from concurrent.futures import ProcessPoolExecutor
-from functools import partial
-
-def parallel_pixel_processing(healpix_surface, config):
-    process_pixel = partial(process_single_pixel, config=config)
-    pixel_tasks = [(pixel_id, sources) for pixel_id, sources in healpix_surface.items()]
-    
-    with ProcessPoolExecutor(max_workers=config['n_cpus']) as executor:
-        results = list(executor.map(process_pixel, pixel_tasks))
-
-    return combine_results(results)
-```
-
-#### Hierarchical Matching for 100+ Catalogs (NEW: 2026-01-12)
-
-When matching many catalogs simultaneously, naive hypothesis generation becomes intractable:
-
-**The Combinatorial Explosion Problem**:
-```
-For N catalogs, k neighbors each:
-- 2 catalogs: k combinations per anchor
-- 3 catalogs: k² combinations per anchor
-- N catalogs: k^(N-1) combinations per anchor
-
-Example with k=6 neighbors:
-- 3 catalogs:  6^2 = 36 combinations (fast)
-- 10 catalogs: 6^9 = 10 million combinations (impossible)
-- 100 catalogs: 6^99 = astronomical (completely impossible)
-```
-
-**Solution: Hierarchical Hypothesis Building**
-
-Instead of generating all k^(N-1) combinations, build hypotheses incrementally:
-
-```python
-def generate_hypotheses_hierarchical(anchor_source, catalog_trees, config):
-    """
-    Hierarchical matching: O(N × k) instead of O(k^N)
-
-    Algorithm:
-    1. Start with anchor source
-    2. Query ALL other catalogs, get best match from each
-    3. Rank catalogs by B_pos (positional Bayes factor)
-    4. Add catalogs one by one, only if they improve B_pos
-    """
-    max_n_way = config.get('max_n_way_match', 10)
-    min_improvement = config.get('min_B_pos_improvement', 1.1)
-
-    # Step 1: Query all catalogs, get best match from each
-    catalog_best_matches = []
-    for cat_id, tree in catalog_trees.items():
-        if cat_id == anchor_source['catalog_id']:
-            continue
-
-        # K-NN query to find candidates
-        distances, indices = tree.query(anchor_coords, k=k_hypothesis)
-
-        # Find best match (highest B_pos)
-        best_match = None
-        best_B_pos = 0
-        for idx, dist in zip(indices, distances):
-            candidate = catalog_sources[cat_id][idx]
-            B_pos = estimate_B_pos_pairwise(anchor_source, candidate, dist)
-            if B_pos > best_B_pos:
-                best_B_pos = B_pos
-                best_match = candidate
-
-        if best_match:
-            catalog_best_matches.append((cat_id, best_B_pos, best_match))
-
-    # Step 2: Rank catalogs by B_pos (best first)
-    catalog_best_matches.sort(key=lambda x: x[1], reverse=True)
-
-    # Step 3: Build hypothesis hierarchically
-    current_hypothesis = [anchor_source]
-    current_B_pos = 1.0
-
-    for cat_id, match_B_pos, best_source in catalog_best_matches:
-        if len(current_hypothesis) >= max_n_way:
-            break
-
-        # Try adding this source
-        trial_hypothesis = current_hypothesis + [best_source]
-        trial_B_pos = estimate_B_pos_for_hypothesis(trial_hypothesis)
-
-        # Only add if B_pos improves sufficiently
-        if trial_B_pos >= current_B_pos * min_improvement:
-            current_hypothesis = trial_hypothesis
-            current_B_pos = trial_B_pos
-
-    return current_hypothesis
-```
-
-**Why This Works**:
-
-1. **Information Ranking**: Catalogs are ranked by how much positional information they contribute
-2. **Greedy but Optimal**: Best matches added first, diminishing returns after
-3. **Early Termination**: Stop when adding catalogs doesn't improve B_pos
-4. **Linear Complexity**: O(N × k) evaluations instead of O(k^N)
-
-**Mathematical Justification**:
-
-The hierarchical approach is justified by the **submodular** property of positional information:
-
-```
-I(S ∪ {c}) - I(S) ≤ I(T ∪ {c}) - I(T)  when T ⊆ S
-```
-
-Adding a catalog to a larger hypothesis provides diminishing information gain. Therefore:
-- Early catalogs (high B_pos) contribute most information
-- Later catalogs contribute less (often negligible)
-- Greedy selection is near-optimal
-
-**Performance Comparison**:
-
-| Catalogs | Naive O(k^N) | Hierarchical O(N×k) | Speedup |
-|----------|--------------|---------------------|---------|
-| 3 | 36 | 18 | 2× |
-| 10 | 10 million | 60 | 170,000× |
-| 30 | 2 trillion | 180 | 10^10× |
-| 100 | Impossible | 600 | ∞ |
-
-**Configuration Parameters**:
-
-```yaml
-# Activation threshold (use hierarchical when n_catalogs > this)
-smart_catalog_selection_threshold: 6
-
-# Maximum catalogs per hypothesis
-max_n_way_match: 10
-
-# Adaptive k based on anchor precision
-knn_k_hypothesis_min: 4    # For precise sources (σ ≤ 2")
-knn_k_hypothesis_max: 6    # For imprecise sources (σ > 2")
-
-# Minimum B_pos improvement to add catalog (1.1 = 10% improvement)
-min_B_pos_improvement: 1.1
-```
-
-### Handling Missing Data
-
-#### Photometric Data
-
-When magnitude measurements are missing:
-
-```python
-def calculate_photometric_bayes_factor_robust(sources, distributions):
-    B_phot = 1.0  # Default to no photometric information
-    
-    for i in range(len(sources)):
-        for j in range(i+1, len(sources)):
-            # Check if both sources have magnitude measurements
-            if (sources[i].get('magnitude') is not None and 
-                sources[j].get('magnitude') is not None):
-                
-                # Use photometric information
-                q_prob, n_prob = lookup_distributions(...)
-                B_phot *= q_prob / n_prob
-            # else: no photometric constraint (B_phot factor = 1.0)
-    
-    return B_phot
-```
-
-#### Position Errors
-
-Position errors drive the inverse-variance weights `w = 1/σ²`, so an invalid error
-value is dangerous: a `0` (commonly used in input catalogs to mean "error not
-measured") would be read as a *perfect* position and dominate a weighted-mean merge,
-pulling the combined position toward the worst-measured source. LyRA therefore
-sanitizes position errors **once at ingestion** (in `load_catalogs`), so every
-downstream consumer (B_pos, the weighted-mean output position, the released
-`pos_error`) sees the same clean value:
-
-```python
-# In load_catalogs(), right after pos_error is populated:
-df['pos_error'] = pd.to_numeric(df['pos_error'], errors='coerce')
-bad = ~np.isfinite(df['pos_error']) | (df['pos_error'] <= 0)   # NaN / inf / <= 0
-if bad.any():
-    valid = df.loc[~bad, 'pos_error']
-    if len(valid) > 0:
-        fallback = float(valid.median())              # catalog's own median error
-    else:
-        fallback = float(config['angular_resolutions'][catalog_id])  # last resort
-    df.loc[bad, 'pos_error'] = fallback
-```
-
-The fallback is the **median of that catalog's own valid errors** — self-calibrating
-and on the right scale by construction. Only if the entire column is invalid does it
-fall back to the catalog's angular resolution. The number of replaced values is logged
-so upstream data problems surface rather than being silently absorbed.
-
-### Advanced Priors
-
-#### Magnitude-Dependent Position Errors
-
-Bright sources are often better measured:
-
-```python
-def magnitude_dependent_error(magnitude, base_error):
-    """Position error decreases with brightness (higher S/N)."""
-    if magnitude is None:
-        return base_error
-    
-    # Empirical relation: error ∝ 10^(0.2×magnitude)  
-    brightness_factor = 10**(0.2 * (magnitude - 20.0))
-    return base_error * max(0.5, brightness_factor)  # Don't go below 50% of base
-```
-
-#### Color-Dependent Photometric Priors
-
-Different populations have different color distributions:
-
-```python
-def population_aware_photometric_prior(colors, source_type_probabilities):
-    """Weight photometric Bayes factor by population probabilities."""
-    B_phot_population = 0.0
-    
-    for population in ['AGN', 'stars', 'galaxies']:
-        B_phot_pop = calculate_B_phot_for_population(colors, population)
-        population_weight = source_type_probabilities[population]
-        B_phot_population += B_phot_pop * population_weight
-        
-    return B_phot_population
-```
-
-### Quality Assessment
-
-#### Cross-Validation
-
-Test matching accuracy using synthetic data:
-
-```python
-def validate_matching_accuracy(n_trials=1000):
-    results = []
-    
-    for trial in range(n_trials):
-        # Generate synthetic multi-wavelength catalog
-        true_sources = generate_random_sources(n_sources=1000)
-        observed_catalogs = add_observational_noise(true_sources)
-        
-        # Run matching
-        matches = run_lyra_pipeline(observed_catalogs)
-        
-        # Evaluate accuracy
-        completeness = fraction_recovered(matches, true_sources)
-        reliability = fraction_correct(matches, true_sources)
-        
-        results.append({'completeness': completeness, 'reliability': reliability})
-    
-    return analyze_validation_results(results)
-```
-
-#### Posterior Probability Calibration
-
-Check if stated probabilities match actual match rates:
-
-```python
-def check_probability_calibration(matches, validation_set):
-    """Verify that P=0.8 matches are actually correct 80% of the time."""
-    
-    probability_bins = np.arange(0.1, 1.0, 0.1)
-    calibration_results = []
-    
-    for p_low, p_high in zip(probability_bins[:-1], probability_bins[1:]):
-        # Find matches in this probability range
-        bin_matches = [m for m in matches 
-                      if p_low <= m['posterior_probability'] < p_high]
-        
-        # Check actual success rate
-        if len(bin_matches) > 0:
-            actual_rate = count_correct_matches(bin_matches, validation_set) / len(bin_matches)
-            expected_rate = (p_low + p_high) / 2
-            
-            calibration_results.append({
-                'expected': expected_rate,
-                'actual': actual_rate,
-                'n_matches': len(bin_matches)
-            })
-    
-    return calibration_results
-```
+## 9. Interpreting the Output
+
+### Quality tiers
+
+Each association is labelled for easy filtering. Tiers are based on the
+conflict-set relative probability (§6.2), so a match is judged against the
+hypotheses that genuinely compete with it:
+
+| Tier | Criteria |
+|------|----------|
+| **SECURE** | p ≥ 0.9, or p ≥ 0.5 with n ≥ 3 catalogs |
+| **RELIABLE** | p ≥ 0.5, or p ≥ 0.1 with n ≥ 3 catalogs |
+| **POSSIBLE** | p ≥ 0.1 for a 2-way match |
+| **UNSURE** | unmatched, though associations for it *were* evaluated |
+
+**Why n-way matters**: a 3-way alignment is far less likely to occur by chance
+than a 2-way one, which is why a 3-way match earns a higher tier at the same
+probability. The worked example shows this quantitatively — the 3-way had the
+worst χ² of the four hypotheses and still won by four orders of magnitude in
+odds.
+
+**The UNSURE tier is structural, not a threshold.** A source is UNSURE when it
+appeared in at least one multi-source hypothesis and none of those hypotheses
+was accepted: an association was genuinely considered and rejected. A source
+with no tier at all is a different case — no counterpart was ever considered for
+it, because nothing lay within reach. The distinction is useful: UNSURE marks
+where the method looked and declined, untiered marks where it never looked.
+
+### Which probability to use
+
+The output reports more than one probability, and they answer different
+questions (§6.2). Use the **relative probability** to judge how good a match is,
+since it is normalized only against genuine competitors. The
+**posterior probability** is normalized across the entire spatial group and is
+what ranks hypotheses during assignment; it can be suppressed for a perfectly
+sound match that happens to share a group with a much stronger one. Compare like
+with like, and prefer the relative probability when filtering a science sample.
 
 ---
 
-## Summary
+## 10. Summary
 
-This guide has covered the complete theoretical foundation of Bayesian astronomical catalog matching:
+**The problem.** Multi-wavelength surveys observe the same objects with very
+different resolutions in fields of varying crowding. Nearest-neighbour matching
+cannot weigh precision against coincidence, and fails on all three counts.
 
-### Key Concepts Learned
+**The framework.** Every plausible association, including the null, is assigned
+a probability from three ingredients:
 
-1. **The Problem**: Multi-wavelength astronomy requires matching sources across catalogs with different resolutions, sensitivities, and crowding levels.
+```
+B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2)     all-sky, radians
+B_n   = B_pos × [Ω/(4π)]^(n-1)                         prior rescaled to the pixel
+B_phot = ∏ q(mᵢ,mⱼ) / n(mᵢ,mⱼ)                         photometric evidence
+λ     = Ω × geo × ∏ρᵢ                                  chance-alignment rate
+odds  = B_n × B_phot / λ                               posterior odds vs null
+P(H)  = odds / (1 + ∑ odds)                            proper probability
+```
 
-2. **Bayesian Framework**: Use probabilities rather than binary decisions, accounting for all uncertainties and prior knowledge.
+**The key ideas.**
 
-3. **Three-Component Model**: 
-   - **Positional evidence** (how well do positions agree?)
-   - **Photometric evidence** (do colors make astrophysical sense?)
-   - **Prior knowledge** (how crowded is this region?)
+1. Weight each source by its own precision, never by a survey-wide radius.
+2. Evaluate all configurations at once — subsets and supersets are competing
+   physical claims.
+3. Let local density set the prior: the same separation means different things
+   in sparse and crowded fields.
+4. Use photometry when it is informative, and fall back gracefully to B_phot = 1
+   when it is not.
+5. Resolve conflicts globally, so each source ends up in at most one match.
+6. Report probabilities, not verdicts, and preserve enough information for the
+   user to make their own cut.
 
-4. **Comprehensive Hypothesis Testing**: Consider all possible match combinations, not just nearest neighbors.
+**References**
 
-5. **Global Optimization**: Resolve conflicts to ensure each source appears in at most one match.
-
-### Mathematical Framework
-
-- **Positional Bayes Factor**: B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2) — all-sky Bayes factor (radians)
-- **Pixel-rescaled B_n**: B_n = B_pos × [Ω/(4π)]^(n-1) — uniform position prior rescaled from the full sky to the HEALPix pixel
-- **Photometric Bayes Factor**: B_phot = ∏[q(mᵢ,mⱼ)/n(mᵢ,mⱼ)] — dimensionless
-- **Spurious Rate**: λ = Ω × geo × ∏ρᵢ — dimensionless
-  - geo = [π × Σσ² × k²]^(n-1) / (n-1)! — geometric search volume in sr^(n-1)
-  - Ω = 4π/(12 × nside²) — HEALPix pixel solid angle
-  - References: Budavári & Szalay (2008), Pineau et al. (2017)
-- **Dimensionless Odds**: odds = B_n × B_phot / λ
-- **Posterior Probability**: P(Hₖ|data) = oddsₖ/(1 + ∑oddsᵢ) — proper probability in [0,1]
-
-### Implementation Strategy
-
-- **HEALPix spatial organization** for scalability
-- **Boundary buffer zones** to handle pixel edges
-- **Adaptive hypothesis sampling**: Two-strategy approach for 100-1000× speedup
-  - Exhaustive enumeration for small groups (≤20 sources)
-  - Symmetric K-NN sampling with dynamic thresholds for large groups
-- **Vectorized calculations** for performance
-- **Early termination** to skip unlikely hypotheses
-- **Parallel processing** across sky regions
-
-### Quality Tier Classification
-
-LyRA provides a quality tier system to help users filter matches by reliability:
-
-| Tier | Criteria | Interpretation |
-|------|----------|----------------|
-| **SECURE** | posterior ≥ 0.9 OR (posterior ≥ 0.5 AND n_way ≥ 3) | High-confidence matches |
-| **RELIABLE** | posterior ≥ 0.5 OR (posterior ≥ 0.1 AND n_way ≥ 3) | Good matches with strong evidence |
-| **POSSIBLE** | posterior ≥ 0.1 AND n_way = 2 | 2-way matches at threshold |
-| **UNSURE** | Unmatched source with rejected hypotheses | Had potential matches below threshold |
-
-**Why n-way matters**: 3+ catalog matches are inherently more reliable because the probability of chance alignment across 3+ independent catalogs is much lower than for 2 catalogs. This is why 3-way matches can be considered RELIABLE even at lower posteriors.
-
-**UNSURE tier**: Flags unmatched sources that were part of hypotheses that didn't meet the threshold. Users can investigate these in `all_hypotheses.csv` to understand why they weren't matched.
-
-### Scientific Impact
-
-This framework enables:
-- **Rigorous multi-wavelength science** with quantified uncertainties
-- **Scalable processing** of billion-source surveys
-- **Objective comparison** of different matching strategies
-- **Complete statistical analysis** of match probabilities
-
-The LyRA v2.1 implementation represents a state-of-the-art realization of these theoretical principles, providing the astronomical community with a powerful tool for multi-wavelength source matching in the era of large surveys.
+- Budavári, T. & Szalay, A. S. 2008, ApJ, 679, 301 — Bayesian cross-identification
+- Pineau, F.-X. et al. 2017, A&A, 597, A89 — multi-catalog χ² formulation
+- Sutherland, W. & Saunders, W. 1992, MNRAS, 259, 413 — likelihood-ratio method

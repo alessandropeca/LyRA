@@ -13,12 +13,13 @@ LyRA performs probabilistic source association across multiple astronomical cata
 - **Position Uncertainty Handling**: Properly weights sources by measurement precision, with per-catalog-pair search radii
 - **Scalable**: HEALPix spatial indexing with hierarchical hypothesis generation, pre-indexed photometric distributions, and memory-efficient parallelism (works on Linux and macOS with any number of CPUs)
 - **Quality Classification**: SECURE/RELIABLE/POSSIBLE/UNSURE tiers for easy filtering
+- **Post-Greedy Reattach** (optional): recovers sources the framework correctly but unhelpfully orphans when one catalog's position error is far larger than the others'
 - **Reproducible**: with `random_seed` set, two runs on identical input produce byte-identical output (deterministic tie-breaking + seeded sampling), even under parallel execution
 
 ## Installation
 
 ```bash
-pip install numpy pandas astropy astropy-healpix pyyaml scipy tqdm matplotlib
+pip install numpy pandas astropy astropy-healpix pyyaml scipy pyarrow tqdm matplotlib
 ```
 
 ## Quick Start
@@ -62,41 +63,86 @@ python lyra_main.py config.yaml
 
 | Tier | Description |
 |------|-------------|
-| SECURE | High confidence (posterior >= 0.9 or multi-catalog with p >= 0.5) |
-| RELIABLE | Good match (posterior >= 0.5 or multi-catalog with p >= 0.1) |
-| POSSIBLE | Marginal 2-way match (posterior >= 0.1) |
+| SECURE | High confidence (p >= 0.9, or p >= 0.5 with 3+ catalogs) |
+| RELIABLE | Good match (p >= 0.5, or p >= 0.1 with 3+ catalogs) |
+| POSSIBLE | Marginal 2-way match (p >= 0.1) |
 | UNSURE | Unmatched, but at least one cross-catalog association was evaluated for it and none was accepted |
 
-The UNSURE flag is **structural** — it carries no threshold. An unmatched single-catalog source is tiered UNSURE when it appeared in at least one multi-source hypothesis that the global assignment did not accept; an unmatched source with no `quality_tier` at all was never considered against any cross-catalog counterpart (isolated). `quality_tier` for matched rows is computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
+Here `p` is the conflict-set relative probability (`relative_prob`), not the group-normalized posterior. The UNSURE flag is **structural** — it carries no threshold. An unmatched single-catalog source is tiered UNSURE when it appeared in at least one multi-source hypothesis that the global assignment did not accept; an unmatched source with no `quality_tier` at all was never considered against any cross-catalog counterpart (isolated). `quality_tier` for matched rows is computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
 
 ## Configuration Options
 
+Defaults below are what LyRA uses when a key is **absent** from your config.
+The bundled `config.yaml` deliberately sets tuned values that differ from
+several of these; it is the better starting point for a real run.
+
+### Thresholds
+
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `posterior_probability_threshold` | Minimum posterior for accepted matches | `1e-50` |
-| `min_bayes_factor_threshold` | Early-exit threshold for Bayes factor computation | `1e-30` |
-| `healpix_nside` | HEALPix resolution (higher = finer) | `512` |
-| `n_cpus` | Number of parallel workers | `4` |
-| `search_radius_multiplier` | k-sigma multiplier for per-catalog-pair search radii | `3.0` |
-| `spatial_group_extent_multiplier` | Max allowed group extent as multiple of search radius | `2.5` |
-| `hypothesis_exhaustive_threshold` | Group size below which exhaustive enumeration is used | `20` |
-| `hypothesis_quality_percentile` | Keep top X% hypotheses by quality score | `50` |
-| `knn_k` | K-nearest neighbours for symmetric KNN hypothesis strategy | `10` |
-| `max_hypotheses_per_group` | Hard cap on hypotheses generated per spatial group | `100000` |
-| `smart_catalog_selection_threshold` | Activate hierarchical matching for groups with more than N catalogs | `6` |
-| `use_catalog_ids` | Use real catalog IDs in `source_id_all` output column | `false` |
-| `id_columns` | Column name per catalog for real IDs (one per catalog, `null` = row index) | `[null, ...]` |
-| `exact_coordinate_match_override` | Force-match sources with near-identical coordinates when density prior dominates | `true` |
-| `exact_coordinate_match_override_radius` | Separation threshold in arcsec for the coordinate override | `0.0001` |
-| `export_hypotheses_csv` | Export `all_hypotheses.csv` in addition to parquet (can be 100 GB+ for large runs) | follows `export_csv` |
+| `posterior_probability_threshold` | Legacy single knob; supplies the fallback for the three keys below | `0.05` |
+| `acceptance_threshold` | Minimum `match_probability` for an accepted match | inherits above |
+| `photo_skip_threshold` | Skip photometric evaluation when position-only evidence is already hopeless | inherits above |
+| `unsure_threshold` | **Retired** — the UNSURE tier is structural now; accepted but ignored | — |
+| `min_bayes_factor_threshold` | Early-exit floor on positional B_pos | `1e-6` |
+
+### Spatial grouping and parallelism
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `healpix_nside` | HEALPix resolution (higher = finer pixels) | `512` |
+| `n_cpus` | Parallel workers | all cores |
+| `search_radius_multiplier` | k-sigma multiplier for per-catalog-pair search radii | `4.0` |
+| `spatial_group_extent_multiplier` | Max group extent as a multiple of the search radius | `2.5` |
 | `matching_chunk_size` | Spatial groups per chunk during matching (lower = less RAM) | `50000` |
-| `memory_guard_gb` | Minimum available RAM (GB) before graceful shutdown (Linux only) | `20.0` |
-| `persist_hypothesis_source_ids` | Write `hypothesis_encoded_ids.bin`/`hypothesis_offsets.bin`/`hypothesis_ids_meta.json` alongside `all_hypotheses.parquet`, preserving the hypothesis-level conflict graph for post-hoc analysis without a full re-run. Instrumentation only — cannot change any matching result. | `true` |
-| `random_seed` | Seed for all sampling; ensures byte-identical reproducible runs | `42` |
+| `memory_guard_gb` | Available-RAM floor before graceful shutdown (Linux only) | `20.0` |
+
+### Hypothesis generation
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `hypothesis_exhaustive_threshold` | Group size up to which enumeration is exhaustive | `20` |
+| `hypothesis_quality_percentile` | Keep top X% of hypotheses by quality score | `50` |
+| `knn_k` | K-nearest neighbours for the symmetric KNN strategy | `10` |
+| `max_hypotheses_per_group` | Hard cap per spatial group | `100000` |
+| `smart_catalog_selection_threshold` | Use incremental hypothesis building above this catalog count | `6` |
+| `max_n_way_match` | Safety ceiling on catalogs per hypothesis; growth normally stops on its own when log B_pos no longer improves | `100` |
+| `candidates_per_catalog` | Candidates harvested per catalog per anchor | `3` |
+| `hypothesis_swap_max_iterations` | Swap-refinement passes (`0` disables) | `5` |
+| `emit_intermediate_hypotheses` | Emit every growth-step prefix, so tight sub-clusters can compete on their own | `true` |
+
+### Astrometric coincidence reattach (post-greedy)
+
+Optional domain-knowledge pass that runs after the global assignment. See
+`THEORY_GUIDE.md` §7.4 for why it exists and what it does not claim to be.
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `astrometric_coincidence_reattach` | Enable the pass | `false` |
+| `astrometric_coincidence_relaxed_threshold` | Outer separation ceiling in arcsec; never attach beyond it | `0.1` |
+| `astrometric_coincidence_mahalanobis_threshold` | Accept when `d = sep / sqrt(sigma_a^2 + sigma_b^2)` is below this | `1.5` |
+| `astrometric_coincidence_consolidate_max_n_cats` | Consolidate matches with at most this many catalogs into larger ones (`0` disables) | `2` |
+
+Attached and consumed associations are flagged in the output
+(`astrometric_coincidence_attached_sources`, `consumed_subhypothesis_evidence`),
+so framework-derived and override-derived matches stay separable.
+
+### Output and reproducibility
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `exact_coordinate_match_override` | Floor the odds for shared-astrometry duplicates whose separation is below the radius below | `true` |
+| `exact_coordinate_match_override_radius` | Separation threshold in arcsec for that override | `0.001` |
+| `use_catalog_ids` | Use real catalog IDs in the `source_id_all` column | `false` |
+| `id_columns` | ID column per catalog (`null` = row index) | `[null, ...]` |
+| `export_csv` | Write CSV copies alongside Parquet | `true` |
+| `export_hypotheses_csv` | Also export `all_hypotheses.csv` (can exceed 100 GB) | follows `export_csv` |
+| `persist_hypothesis_source_ids` | Write the hypothesis conflict graph as `.bin` sidecars for post-hoc analysis. Instrumentation only — cannot change any matching result. | `true` |
+| `random_seed` | Seed for all sampling; required for byte-identical runs | unseeded |
 
 > **Reproducibility note:** With `random_seed` set, two runs on the same input produce byte-identical output. Determinism is enforced in two places: (1) the global greedy match assignment breaks posterior ties with a collision-resistant signature of each hypothesis's full source-id set (rather than the non-deterministic parallel-worker completion order), and (2) both the parent and worker RNGs are seeded so the photometric q(m)/n(m) sampling is fixed. Without a `random_seed`, the photometric sampling varies run-to-run by ±1-2 matches.
 
-> **Server note:** `n_cpus` can be set to the full core count of the machine. Before workers are forked, shared read-only data (photometric distributions, pixel densities, pixel coverage) is serialized to a temp pickle file and freed from the parent — each worker loads its own copy from disk. This avoids Python refcount-triggered COW page duplication that would otherwise inflate RAM by ~100 GB at 100+ catalogs. Accumulators during the matching phase write to binary temp files instead of growing Python lists in the parent. Catalogs and spatial groups are also cached to disk before the matching phase and loaded in chunks, keeping peak RAM bounded. On Linux, a memory guard thread monitors `/proc/meminfo` and triggers graceful shutdown if available RAM drops below the `memory_guard_gb` threshold. Worker processes are protected against orphaning via `PR_SET_PDEATHSIG`.
+> **Server note:** `n_cpus` can be set to the full core count of the machine. Read-only shared data (photometric distributions, pixel densities, pixel coverage) is written to memory-mapped binary blobs before workers are forked, so the kernel page cache holds a single physical copy no matter how many workers run — rather than one deserialized copy per worker, which at 100+ catalogs would add hundreds of GB. Accumulators write to binary temp files instead of growing Python lists in the parent, and catalogs and spatial groups are cached to disk and reloaded in chunks, keeping peak RAM bounded. On Linux a guard thread watches `/proc/meminfo` and stops gracefully between chunks if available RAM falls below `memory_guard_gb`; workers are protected against orphaning via `PR_SET_PDEATHSIG`.
 
 See `config.yaml` for a complete example with all parameters.
 
@@ -119,7 +165,7 @@ P(H_i) = odds_i / (1 + Σ odds_j)     proper probability in [0,1]
 
 B_pos evaluated in radians is the Budavári & Szalay all-sky Bayes factor; the [Ω/(4π)]^(n-1) factor rescales its uniform position prior from the full sphere to the HEALPix pixel, consistent with λ being built from per-pixel densities. The odds (stored as `B_total`) are the **posterior odds** against the null — the 1/λ factor is the prior odds (prior match probability 1/(1+λ)). Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
 
-See `THEORY_GUIDE.md` for a detailed derivation and worked examples.
+See `THEORY_GUIDE.md` for the full derivation, a worked example in two density regimes, and a discussion of where the framework's independence assumption breaks down.
 
 ## Example Use Case
 
@@ -137,8 +183,8 @@ angular_resolutions: [15, 1, 2]
 
 ## Documentation
 
-- **`THEORY_GUIDE.md`** - Complete mathematical framework with derivations and worked examples
-- **`changes_log.md`** - Detailed log of all code modifications
+- **`THEORY_GUIDE.md`** - The statistical framework: derivations, worked example, and the method's known limits
+- **`config.yaml`** - Annotated configuration with every parameter
 
 ## License
 
