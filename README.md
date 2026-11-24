@@ -61,6 +61,23 @@ python estimate_prior_completeness.py --config config.yaml   # writes <output_di
 
 Set `prior_completeness_file:` to that JSON and re-run LyRA; the report says whether the re-run is needed (it warns when more than 0.5% of matched entries would change). Uses `numba` if installed, else pure Python.
 
+5. **Optional — quality flags**, after the final LyRA run. Adds flag columns to `lyra_catalog.parquet` in place (and to its `lyra_catalog.csv` copy, if present); use `--out` to write a separate file instead:
+
+```bash
+python quality_flags.py --config config.yaml
+```
+
+| Column | Meaning |
+|--------|---------|
+| `match_quality_tier` | `quality_tier` in lower case; untiered sources → `isolated` |
+| `match_probability` | `bayes_factor / (1 + bayes_factor)`; NaN for unmatched sources |
+| `match_probability_relative` | `relative_prob` |
+| `astrometry_attached` | the post-greedy reattach added a source to this match |
+| `in_galactic_plane` | \|b\| < `--b-cut` (default 10°) |
+| `close_intra_dup_arcsec` / `close_intra_dup_partner` | separation to, and row index of, the nearest other row within `--dup-radius` (default 1″) sharing an input catalog |
+
+A same-catalog neighbour well inside the catalog's position error usually means the input lists the object twice (LyRA removes only exact-coordinate duplicates); at larger separations it can be a genuine close pair, so choose the cut per catalog.
+
 ## Output
 
 | File | Description |
