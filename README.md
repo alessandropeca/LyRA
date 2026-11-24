@@ -37,10 +37,13 @@ dec_columns: [DEC, dec, DEJ2000]
 position_errors: [1.0, 0.1, 0.5]  # arcseconds (or column names)
 
 angular_resolutions: [15, 1, 2]   # arcseconds
+magnitude_columns: [[], [], []]   # per-catalog columns for photometric evidence ([] = none)
 posterior_probability_threshold: 0.1
 
 n_cpus: 4
 ```
+
+Each catalog is a `.parquet` or `.csv` file with RA/Dec in decimal degrees. Every per-catalog list must have one entry per file, in the same order as `catalog_files`.
 
 2. **Run the matching**:
 
@@ -49,6 +52,14 @@ python lyra_main.py config.yaml
 ```
 
 3. **Check results** in the `results/` directory.
+
+4. **Optional — self-consistent prior completeness** (Budavári & Szalay 2008, Sect. V.3). After a run (with `persist_hypothesis_source_ids: true`, the default), estimate the completeness f per catalog set from the stored hypotheses, without re-running LyRA:
+
+```bash
+python estimate_prior_completeness.py --config config.yaml   # writes <output_dir>/prior_completeness.json
+```
+
+Set `prior_completeness_file:` to that JSON and re-run LyRA; the report says whether the re-run is needed (it warns when more than 0.5% of matched entries would change). Uses `numba` if installed, else pure Python.
 
 ## Output
 
@@ -68,7 +79,7 @@ python lyra_main.py config.yaml
 | POSSIBLE | Marginal 2-way match (p >= 0.1) |
 | UNSURE | Unmatched, but at least one cross-catalog association was evaluated for it and none was accepted |
 
-Here `p` is the conflict-set relative probability (`relative_prob`), not the group-normalized posterior. The UNSURE flag is **structural** — it carries no threshold. An unmatched single-catalog source is tiered UNSURE when it appeared in at least one multi-source hypothesis that the global assignment did not accept; an unmatched source with no `quality_tier` at all was never considered against any cross-catalog counterpart (isolated). `quality_tier` for matched rows is computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
+Here `p` is the conflict-set relative probability (`relative_prob`), not the group-normalized posterior. An unmatched single-catalog source is tiered UNSURE when it appeared in at least one multi-source hypothesis with `match_probability >= unsure_min_match_probability` (default 0.1) and no association containing it was accepted (accepted = passed `acceptance_threshold`); an unmatched source with no `quality_tier` had no credible cross-catalog candidate (isolated). The criterion is evidence-based, so the label does not depend on the search radius. `quality_tier` for matched rows is computed from `relative_prob` (each hypothesis's odds normalized only against hypotheses it actually conflicts with — shares a source with — not the whole spatial group). The output also carries `posterior_prob` (group-normalized, used internally to rank competing hypotheses during greedy assignment) for reference; the two agree when a match has no competing sub-hypotheses and can otherwise differ.
 
 ## Configuration Options
 
@@ -83,7 +94,10 @@ several of these; it is the better starting point for a real run.
 | `posterior_probability_threshold` | Legacy single knob; supplies the fallback for the three keys below | `0.05` |
 | `acceptance_threshold` | Minimum `match_probability` for an accepted match | inherits above |
 | `photo_skip_threshold` | Skip photometric evaluation when position-only evidence is already hopeless | inherits above |
-| `unsure_threshold` | **Retired** — the UNSURE tier is structural now; accepted but ignored | — |
+| `unsure_threshold` | **Retired** — replaced by `unsure_min_match_probability`; accepted but ignored | — |
+| `unsure_min_match_probability` | Minimum `match_probability` a rejected candidate must reach to make its sources UNSURE | `0.1` |
+| `prior_completeness` | Prior completeness f: true-association density ρ* = f × min(ρ_i). `1.0` = every source of the sparsest catalog has a counterpart (upper bound) | `1.0` |
+| `prior_completeness_file` | Optional JSON table of f per catalog set (keys = catalog file names); overrides `prior_completeness` | none |
 | `min_bayes_factor_threshold` | Early-exit floor on positional B_pos | `1e-6` |
 
 ### Spatial grouping and parallelism
@@ -154,16 +168,16 @@ LyRA implements a Bayesian cross-matching framework combining:
 - **Budavari & Szalay (2008)**, ApJ, 679, 301 - Bayesian framework, dimensionless posteriors
 - **Sutherland & Saunders (1992)**, MNRAS, 259, 413 - Likelihood ratio methodology
 
-All quantities are **dimensionless** for any number of catalogs n >= 2:
+The odds are **dimensionless** for any number of catalogs n >= 2:
 
 ```
-B_n   = B_pos × [Ω/(4π)]^(n-1)       dimensionless position Bayes factor
-λ     = Ω × geo × ∏ρ_i               dimensionless spurious rate
-odds  = B_n × B_phot / λ              dimensionless odds ratio
-P(H_i) = odds_i / (1 + Σ odds_j)     proper probability in [0,1]
+p_pos  = B_pos / (4π)^(n-1)              positional density        [sr^-(n-1)]
+prior  = ρ* / ∏ρ_i,  ρ* = f × min(ρ_i)   prior odds                [sr^(n-1)]
+odds   = p_pos × B_phot × prior          dimensionless odds ratio
+P(H_i) = odds_i / (1 + Σ odds_j)         proper probability in [0,1]
 ```
 
-B_pos evaluated in radians is the Budavári & Szalay all-sky Bayes factor; the [Ω/(4π)]^(n-1) factor rescales its uniform position prior from the full sphere to the HEALPix pixel, consistent with λ being built from per-pixel densities. The odds (stored as `B_total`) are the **posterior odds** against the null — the 1/λ factor is the prior odds (prior match probability 1/(1+λ)). Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
+This is the Budavári & Szalay (2008) prior P₀ = N*/∏N_i written with densities: the sky area cancels for every n, so neither the HEALPix pixel area nor the search radius enters the odds. Each ρ_i is the density of catalog i (sources / pixel area) in the HEALPix pixel where source i lies; f is the prior completeness (`prior_completeness`, or a per-catalog-set table). The odds (stored as `B_total`) are the **posterior odds** against the null; the output column `density_prior` holds the natural log of ρ*/∏ρ_i. Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
 
 See `THEORY_GUIDE.md` for the full derivation, a worked example in two density regimes, and a discussion of where the framework's independence assumption breaks down.
 

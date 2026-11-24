@@ -55,8 +55,7 @@ _bayesian_worker_config = None
 _bayesian_worker_photometric_distributions = None
 _bayesian_worker_pixel_densities = None
 _bayesian_worker_pixel_coverage = None
-_worker_omega = None          # pixel solid angle (sr) — constant for the run
-_worker_log_omega_4pi = None  # log(omega / 4pi) — constant for the run
+LOG_4PI = np.log(4.0 * np.pi)  # full-sky solid angle; the odds contain no pixel area (2026-09-28)
 
 # Pre-computed factorial lookup table (n=0..200) — avoids repeated factorial() calls in hot path
 # Upper bound 200 covers any conceivable hypothesis size regardless of config values
@@ -1291,6 +1290,9 @@ def get_catalog_appropriate_radius(sources, config):
 
 def estimate_coverage_adaptive_subdivision(cat_sources, nside):
     """
+    NOT USED since 2026-10-02 (densities are now n / pixel area; see
+    precompute_pixel_densities_and_coverage). Kept for reference only.
+
     Estimate area covered by catalog sources within a pixel using adaptive HEALPix subdivision
     
     Strategy:
@@ -1382,16 +1384,18 @@ def precompute_pixel_densities_and_coverage(healpix_surface: Dict[int, np.ndarra
                 pixel_coverage[pixel_id][cat_id] = 0.0
                 continue
 
-            # Estimate covered area using adaptive subdivision
-            coverage_sr = estimate_coverage_adaptive_subdivision(cat_sources, nside)
+            # Local density = sources of this catalog in the pixel / pixel area
+            # (Budavári & Szalay 2008: rho_i = N_i / Omega). Changed 2026-10-02: the
+            # previous covered-area estimate (estimate_coverage_adaptive_subdivision)
+            # overestimated the density by ~6e7 for a single source in a pixel (its
+            # 3-sigma error circle was taken as the covered area) and by x2-2.5 for
+            # 2-50 sources (occupied sub-pixel fraction ~ n/K for sparse points).
+            # Tested against the observed chance-coincidence rate near other catalogs'
+            # sources: n / pixel area is unbiased within ~5% (all cell sizes),
+            # +-0.09 dex per catalog (analysis/referee_2026-09/density_estimator_test.py).
+            coverage_sr = pixel_area_sr
             pixel_coverage[pixel_id][cat_id] = coverage_sr
-
-            # Compute local density: sources / covered_area
-            if coverage_sr > 0:
-                density = n_sources / coverage_sr
-            else:
-                # Fallback: use full pixel area
-                density = n_sources / pixel_area_sr
+            density = n_sources / pixel_area_sr
 
             pixel_densities[pixel_id][cat_id] = density
 
@@ -1401,82 +1405,109 @@ def precompute_pixel_densities_and_coverage(healpix_surface: Dict[int, np.ndarra
 
     return pixel_densities, pixel_coverage
 
-def _spurious_rate_core(densities: np.ndarray, sigmas_rad: np.ndarray,
-                        n: int, k_sigma: float, omega: float) -> float:
-    """Pure-array spurious-rate math. See calculate_spurious_rate for derivation."""
-    sum_sigma_sq = (sigmas_rad ** 2).sum()
-    k_gamma_sq = k_sigma * k_sigma
-    geometric_factor = (np.pi * sum_sigma_sq * k_gamma_sq) ** (n - 1)
-    geometric_factor /= _FACTORIAL_CACHE[n - 1]
-    rho_product = densities.prod()
-    lambda_spur = omega * geometric_factor * rho_product
-    return max(lambda_spur, 1e-300)
+def load_prior_completeness_table(config: Dict) -> None:
+    """Load the per-catalog-set completeness table f_S (config 'prior_completeness_file').
 
-
-def calculate_spurious_rate(sources: List[Dict], pixel_id: int, config: Dict,
-                            pixel_densities: Dict, pixel_coverage: Dict,
-                            group_arrays: Optional[Dict] = None,
-                            indices: Optional[np.ndarray] = None) -> float:
+    The table is written by src/estimate_prior_completeness.py (pipeline Stage 4.5)
+    from a previous run, following the self-consistent prior of Budavári & Szalay
+    (2008, Sect. V.3). Keys are catalog FILE NAMES joined by '|', so reordering the
+    catalog list is safe. Sets not in the table use 'default_by_n' (pooled f of the
+    rare sets with the same number of catalogs). Without a file, the scalar
+    'prior_completeness' is used for every set. Stores the lookup in
+    config['_prior_log_f_table'] / ['_prior_log_f_default'] (read by workers).
     """
-    Calculate dimensionless spurious rate for Bayesian posterior.
+    config['_prior_log_f_table'] = None
+    path = config.get('prior_completeness_file')
+    if not path:
+        print(f"  Prior completeness: scalar f = {config.get('prior_completeness', 1.0)} for every catalog set")
+        return
+    if not os.path.exists(path):
+        # Fail at startup: a silent fallback to the scalar f cost a full rerun
+        # on 2026-09-29 (see NEW_CHANGES.md).
+        raise FileNotFoundError(f"prior_completeness_file {path} not found")
+    with open(path) as fh:
+        t = json.load(fh)
+    idx = {os.path.basename(p): i for i, p in enumerate(config['catalog_files'])}
+    table, skipped = {}, 0
+    for key, f in t['table'].items():
+        ids = [idx.get(name) for name in key.split('|')]
+        if None in ids:
+            skipped += 1          # set involves a catalog not in this run
+            continue
+        table[frozenset(ids)] = float(np.log(f))
+    default = {int(k): float(np.log(v)) for k, v in t['default_by_n'].items()}
+    config['_prior_log_f_table'] = table
+    config['_prior_log_f_default'] = default
+    config['_prior_log_f_default_max'] = default[max(default)]
+    print(f"  Prior completeness: table {path} ({len(table):,} catalog sets, {skipped} skipped, "
+          f"created {t.get('created')}, converged={t.get('converged')}); "
+          f"default f by n: " + ", ".join(f"{k}:{np.exp(v):.3f}" for k, v in sorted(default.items())[:6]))
 
-    Returns λ_dim = Ω × geo_factor × ∏ρ_i  (dimensionless)
 
-    Used with B_n = B_pos_rad × [Ω/(4π)]^(n-1) to compute:
-        odds = B_n × B_phot / λ_dim  (dimensionless)
-        P(H_i) = odds_i / (1 + Σ odds_j)
+def _log_prior_odds_core(densities: np.ndarray, log_completeness: float) -> float:
+    """Pure-array prior math. See calculate_log_prior_odds for derivation."""
+    log_rho = np.log(densities)
+    return float(log_completeness + log_rho.min() - log_rho.sum())
 
-    Unit verification:
-        geo_factor: sr^(n-1)   (from [π × Σσ² × k²]^(n-1))
-        ∏ρ_i: sr^(-n)          (n densities in sr^-1)
-        Ω: sr^1                (pixel solid angle)
-        λ_dim: sr^(n-1) × sr^(-n) × sr^1 = 1  ✓
 
-    References:
-        - Budavári & Szalay (2008, ApJ, 679, 301)
-        - Pineau et al. (2017, A&A, 597, A89, Eq. 74)
+def source_density(pixel_densities, pixel_id: int, cat_id: int) -> float:
+    """Local density (sr^-1) of catalog `cat_id` in HEALPix pixel `pixel_id`.
+
+    Callers pass the source's OWN pixel, where its catalog has >= 1 source, so the
+    density is always > 0 in practice. The 1e-10 floor is only a guard against
+    log(0) and must never set a result (2026-09-28: previously the GROUP pixel was
+    used, and a boundary-buffer member whose catalog had no source there got
+    exactly this floor, inflating its odds by >= 1e10 per such catalog).
     """
-    # pixel_densities/pixel_coverage can be either a nested dict (legacy / pre-fork)
-    # or a MmapPixelMap (inside workers). Both expose compatible access below.
     if isinstance(pixel_densities, MmapPixelMap):
-        if not pixel_densities.contains(pixel_id) or not pixel_coverage.contains(pixel_id):
-            return 1e-300
+        rho = pixel_densities.get(pixel_id, cat_id, default=0.0) if pixel_densities.contains(pixel_id) else 0.0
     else:
-        if pixel_id not in pixel_densities or pixel_id not in pixel_coverage:
-            return 1e-300
+        rho = pixel_densities.get(pixel_id, {}).get(cat_id, 0.0)
+    return max(rho, 1e-10)
 
+
+def calculate_log_prior_odds(sources: List[Dict], config: Dict, pixel_densities: Dict,
+                             group_arrays: Optional[Dict] = None,
+                             indices: Optional[np.ndarray] = None) -> float:
+    """
+    Log prior odds of an n-way association (Budavári & Szalay 2008).
+
+    For n sources from n catalogs with local densities rho_i, a random n-tuple is
+    a true association with prior probability N*/prod(N_i) over any sky area A,
+    where N* = rho* A is the number of true associations. Combined with the
+    positional likelihood (B_pos / (4pi)^(n-1), per sr^(n-1)), the area cancels
+    for every n:
+
+        O = [B_pos / (4pi)^(n-1)] * B_phot * rho* / prod(rho_i)
+
+    so neither the HEALPix pixel area nor the search volume enters the odds.
+    rho* = f_S * min(rho_i): the density of true associations is at most that of
+    the sparsest catalog, times the prior completeness f_S of this catalog set S
+    (table from 'prior_completeness_file', see load_prior_completeness_table;
+    otherwise the scalar 'prior_completeness', 1.0 = every source of the
+    sparsest catalog has a counterpart). Each rho_i is the density of catalog i
+    in the pixel where source i lies.
+
+    Returns log(rho* / prod(rho_i))  [log sr^(n-1)].
+    """
     n = indices.size if group_arrays is not None else len(sources)
-    if n < 2:
-        return 1e-300
-
     if group_arrays is not None:
-        # Fast path: per-group cache hit (built by _build_group_arrays).
-        # density_per_source is already resolved + clipped at group-build time
-        # so the per-hypothesis cost is a pure fancy-index slice (was a Python
-        # generator over an np.fromiter doing dict.get + int cast per source).
         densities = group_arrays['density_per_source'][indices]
-        sigmas_rad = group_arrays['sigma_rad_spurious'][indices]
+        cats = group_arrays['cat_id'][indices]
     else:
-        # Fallback: per-source mmap fetch + per-source radian conversion.
-        # Bit-equivalent to the previous implementation.
-        angular_resolutions = config['angular_resolutions']
-        use_mmap = isinstance(pixel_densities, MmapPixelMap)
-        densities = np.empty(n, dtype=np.float64)
-        sigmas_rad = np.empty(n, dtype=np.float64)
-        for i, src in enumerate(sources):
-            cat_id = src['catalog_id']
-            if use_mmap:
-                rho = pixel_densities.get(pixel_id, cat_id, default=1.0)
-            else:
-                rho = pixel_densities[pixel_id].get(cat_id, 1.0)
-            densities[i] = max(rho, 1e-10)
-            sigma_arcsec = src.get('pos_error', angular_resolutions[cat_id] / 3.0)
-            sigma_arcsec = max(sigma_arcsec, 0.01)
-            sigmas_rad[i] = np.radians(sigma_arcsec / 3600.0)
-
-    k_sigma = config.get('search_radius_multiplier', 3.0)
-    omega = _worker_omega if _worker_omega is not None else 4 * np.pi / (12 * config['healpix_nside'] ** 2)
-    return _spurious_rate_core(densities, sigmas_rad, n, k_sigma, omega)
+        densities = np.array([source_density(pixel_densities, int(s['pixel']), int(s['catalog_id']))
+                              for s in sources], dtype=np.float64)
+        cats = [s['catalog_id'] for s in sources]
+    if n < 2:
+        return 0.0
+    table = config.get('_prior_log_f_table')
+    if table is not None:
+        log_f = table.get(frozenset(int(c) for c in cats))
+        if log_f is None:
+            log_f = config['_prior_log_f_default'].get(n, config['_prior_log_f_default_max'])
+    else:
+        log_f = np.log(config.get('prior_completeness', 1.0))
+    return _log_prior_odds_core(densities, log_f)
 
 
 
@@ -1862,7 +1893,6 @@ def _init_bayesian_worker(config, shared_data_dir):
     kernel-page-cache copy across ALL workers, not one private copy per worker)."""
     global _bayesian_worker_config, _bayesian_worker_photometric_distributions
     global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage
-    global _worker_omega, _worker_log_omega_4pi
     _bayesian_worker_config = config
     _bayesian_worker_pixel_densities = MmapPixelMap(
         os.path.join(shared_data_dir, 'pixel_densities.bin'),
@@ -1876,9 +1906,6 @@ def _init_bayesian_worker(config, shared_data_dir):
         os.path.join(shared_data_dir, 'photometric_dist.bin'),
         os.path.join(shared_data_dir, 'photometric_dist.meta.json'),
     )
-    nside = config['healpix_nside']
-    _worker_omega = 4 * np.pi / (12 * nside ** 2)
-    _worker_log_omega_4pi = np.log(_worker_omega / (4 * np.pi))
     _set_pdeathsig()
 
 
@@ -2759,32 +2786,17 @@ def _build_group_arrays(spatial_group: List[Dict], config: Dict, pixel_id: int,
 
     source_to_idx = {(int(cat_id_arr[i]), int(src_id_arr[i])): i for i in range(n)}
 
-    # Per-source density array: pixel_id is constant within a group so density
-    # depends only on cat_id. Pre-resolving here means the spurious-rate hot
-    # path becomes a pure fancy-index slice (was an np.fromiter over a Python
-    # generator with dict.get + int cast per source per hypothesis).
+    # Per-source density: catalog density in the pixel where THAT source lies
+    # (boundary-buffer members come from neighbouring pixels). Pre-resolving here
+    # keeps the prior hot path a pure fancy-index slice.
     density_per_source = np.full(n, 1.0, dtype=np.float64)
-    if pixel_densities is not None and pixel_id is not None:
-        use_mmap = isinstance(pixel_densities, MmapPixelMap)
-        pixel_present = (
-            (use_mmap and pixel_densities.contains(pixel_id) and pixel_coverage.contains(pixel_id))
-            or (not use_mmap and pixel_id in pixel_densities and pixel_id in pixel_coverage)
-        )
-        if pixel_present:
-            unique_cats = {int(x) for x in cat_id_arr}
-            cat_density: Dict[int, float] = {}
-            if use_mmap:
-                for c in unique_cats:
-                    cat_density[c] = pixel_densities.get(pixel_id, c, default=1.0)
-            else:
-                pix_d = pixel_densities[pixel_id]
-                for c in unique_cats:
-                    cat_density[c] = pix_d.get(c, 1.0)
-            density_per_source = np.array(
-                [cat_density.get(int(c), 1.0) for c in cat_id_arr],
-                dtype=np.float64,
-            )
-    np.maximum(density_per_source, 1e-10, out=density_per_source)
+    if pixel_densities is not None:
+        cache: Dict[Tuple[int, int], float] = {}
+        for i, s in enumerate(spatial_group):
+            key = (int(s['pixel']), int(cat_id_arr[i]))
+            if key not in cache:
+                cache[key] = source_density(pixel_densities, key[0], key[1])
+            density_per_source[i] = cache[key]
 
     # Per-source-pair photometric log-LR matrix. Each pair's LR contribution
     # depends only on the two source dicts and the histogram distributions
@@ -2849,7 +2861,7 @@ def assign_conflict_relative_probabilities(hypothesis_results: List[Dict]) -> No
 
     The denominator runs only over hypotheses that CONFLICT with H_j, i.e. share
     at least one source, because only those are mutually exclusive with it. Two
-    hypotheses over disjoint source sets can both be true and must not be normalized
+    hypotheses over disjoint sources can both be true and must not be normalized
     against one another.
 
     Membership is packed into uint64 bit-words so the conflict test for one
@@ -3034,10 +3046,10 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
     """
     Calculate dimensionless odds for a match hypothesis.
 
-    Computes:
-        B_n    = B_pos_rad × [Ω/(4π)]^(n-1)   (dimensionless)
-        λ      = Ω × geo × ∏ρ                  (dimensionless)
-        odds   = B_n × B_phot / λ              (dimensionless)
+    Computes (Budavári & Szalay 2008 prior; since 2026-09-28, see NEW_CHANGES.md):
+        p_pos  = B_pos / (4π)^(n-1)            (positional density, sr^-(n-1))
+        prior  = ρ* / ∏ρ_i, ρ* = f·min ρ_i     (sr^(n-1); calculate_log_prior_odds)
+        odds   = p_pos × B_phot × prior        (dimensionless; no pixel area, no search volume)
 
     Returns B_total = odds (dimensionless) for posterior computation:
         P(H_i) = odds_i / (1 + Σ odds_j)
@@ -3056,8 +3068,6 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
 
     min_threshold = config.get('min_bayes_factor_threshold', 1e-6)
     n = len(sources)
-    # Use pre-computed worker globals when available (avoids recomputing per-call)
-    omega = _worker_omega if _worker_omega is not None else 4 * np.pi / (12 * config['healpix_nside'] ** 2)
 
     # ===================================================================
     # 1. POSITION LIKELIHOOD (Pineau et al. 2017) — in sr^-(n-1) units
@@ -3069,29 +3079,29 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': 0.0, 'match_probability': -99}
 
     # ===================================================================
-    # 2. DIMENSIONLESS POSITION BAYES FACTOR (Budavári & Szalay 2008)
+    # 2. POSITIONAL DENSITY: B_pos / (4π)^(n-1)   [sr^-(n-1)]
     # ===================================================================
-    # B_n = B_pos × [Ω/(4π)]^(n-1)  — sr^-(n-1) × sr^(n-1) = dimensionless
+    # B_pos carries the full-sky normalisation in its 2^(n-1) factor; dividing by
+    # (4π)^(n-1) gives the flat-sky Gaussian density of the n-1 offsets.
     log_B_pos = np.log(max(B_pos, 1e-300))
-    log_omega_4pi = _worker_log_omega_4pi if _worker_log_omega_4pi is not None else np.log(omega / (4 * np.pi))
-    log_B_n = log_B_pos + (n - 1) * log_omega_4pi
+    log_B_n = log_B_pos - (n - 1) * LOG_4PI
 
     # ===================================================================
-    # 3. SPURIOUS RATE λ (dimensionless)
+    # 3. PRIOR ODDS ρ*/∏ρ_i   [sr^(n-1)]  (Budavári & Szalay 2008)
     # ===================================================================
-    if pixel_densities and pixel_id is not None:
-        lambda_spur = calculate_spurious_rate(sources, pixel_id, config, pixel_densities, pixel_coverage,
-                                              group_arrays=group_arrays, indices=indices)
+    if pixel_densities:
+        log_prior = calculate_log_prior_odds(sources, config, pixel_densities,
+                                             group_arrays=group_arrays, indices=indices)
     else:
-        # No density info: assume λ=1 (equal prior odds)
+        # No density info: odds undefined; keep the positional density alone.
         B_n = np.exp(np.clip(log_B_n, -700, 700))
         match_probability = B_n / (B_n + 1.0)
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': -99, 'B_total': B_n, 'match_probability': match_probability}
 
-    prior = 1.0 / (1.0 + lambda_spur)  # For display/output only
-    log_lambda = np.log(max(lambda_spur, 1e-300))
+    prior = log_prior  # output field 'prior' = natural log of ρ*/∏ρ_i (display only)
+    log_lambda = -log_prior
 
-    # Position-only odds (dimensionless): B_n / λ
+    # Position-only odds (dimensionless)
     log_odds_pos = log_B_n - log_lambda
     odds_pos = np.exp(np.clip(log_odds_pos, -700, 700))
     posterior_pos_only = odds_pos / (odds_pos + 1.0)
@@ -3117,7 +3127,7 @@ def calculate_budavari_bayes_factor_streaming(sources: List[Dict], config: Dict,
         return {'B_pos': B_pos, 'B_phot': -99, 'prior': prior, 'B_total': odds_pos, 'match_probability': match_probability}
 
     # ===================================================================
-    # 5. FINAL DIMENSIONLESS ODDS: odds = B_n × B_phot / λ
+    # 5. FINAL DIMENSIONLESS ODDS: odds = [B_pos/(4π)^(n-1)] × B_phot × ρ*/∏ρ_i
     # ===================================================================
     log_B_phot = np.log(max(B_phot, 1e-300))
     log_odds = log_B_n + log_B_phot - log_lambda
@@ -3566,17 +3576,21 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
     #
     # Restricted to hypotheses with >= 2 sources so that single-source bookkeeping
     # hypotheses (isolated groups) never count as "evaluated".
+    # "Accepted" means passing Gate 3 below, not merely greedy-selected: members
+    # of selected hypotheses that Gate 3 rejects were evaluated and are UNSURE
+    # (paper Sect. 3.3.6; fixed 2026-10-03, they were tiered ISOLATED before).
+    # Since 2026-10-05 only CREDIBLE candidates count (evidence-based): a hypothesis
+    # makes its members "evaluated" only if its match_probability (P_match) is at
+    # least unsure_min_match_probability (default 0.1). Hopeless candidates (e.g.
+    # anything inside a large gamma-ray / BAT search radius) no longer make a
+    # source UNSURE, so the label does not depend on the search radius.
     _sizes = np.diff(offsets_arr)
-    _evaluated = np.unique(encoded_arr[np.repeat(_sizes >= 2, _sizes)])
-    if used_sources:
-        _matched = np.fromiter(used_sources, dtype=np.int64, count=len(used_sources))
-        _evaluated = np.setdiff1d(_evaluated, _matched, assume_unique=True)
-        del _matched
-    close_call_set = {(int(sid // ENCODE_SHIFT), int(sid % ENCODE_SHIFT))
-                      for sid in _evaluated}
-    print(f"UNSURE candidates (evaluated, no association accepted): "
-          f"{len(close_call_set):,}")
-    del _sizes, _evaluated
+    _min_pm = float(config.get('unsure_min_match_probability', 0.1))
+    _pm = pq.read_table(str(hypotheses_parquet), columns=['match_probability']).column(0).to_numpy(
+        zero_copy_only=False).astype(np.float64)
+    _credible = (_sizes >= 2) & np.isfinite(_pm) & (_pm >= _min_pm)
+    _evaluated = np.unique(encoded_arr[np.repeat(_credible, _sizes)])
+    del _sizes, _pm, _credible
 
     del posteriors_arr, sorted_indices, used_sources
     print(f"Selected {len(selected_global_indices)} matches after global assignment")
@@ -3604,6 +3618,7 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
 
     # Step C: read parquet scalar rows + attach reconstructed sources.
     selected_matches = []
+    accepted_ids = []
     pf = pq.ParquetFile(str(hypotheses_parquet))
     row_offset = 0
     for batch in pf.iter_batches(batch_size=PARQUET_FLUSH_SIZE):
@@ -3623,12 +3638,26 @@ def run_budavari_comprehensive_matching(group_chunk_paths: List[str],
                     row['sources'] = [source_lookup[(c, s)] for c, s in pairs]
                     row['catalog_ids'] = sorted({c for c, _ in pairs})
                     selected_matches.append(row)
+                    if len(pairs) > 1:
+                        accepted_ids.extend(c * ENCODE_SHIFT + s for c, s in pairs)
             del df
         row_offset += batch_len
 
     del selected_set, selected_pairs, source_lookup
 
     print(f"After acceptance_threshold {acceptance_threshold}: {len(selected_matches)} matches")
+
+    # ── Gate 2 (UNSURE flag), completed: evaluated minus members of ACCEPTED matches ──
+    if accepted_ids:
+        _accepted = np.unique(np.asarray(accepted_ids, dtype=np.int64))
+        _evaluated = np.setdiff1d(_evaluated, _accepted, assume_unique=True)
+        del _accepted
+    del accepted_ids
+    close_call_set = {(int(sid // ENCODE_SHIFT), int(sid % ENCODE_SHIFT))
+                      for sid in _evaluated}
+    print(f"UNSURE candidates (evaluated, no association accepted): "
+          f"{len(close_call_set):,}")
+    del _evaluated
 
     return close_call_set, selected_matches, n_hypotheses, total_floored
 
@@ -3793,6 +3822,7 @@ def _consolidate_small_matches(
         small_sources = small_match.get('sources', [])
         if not small_sources:
             continue
+        small_cats = {int(s['catalog_id']) for s in small_sources}
 
         # All-pairs check: for each member of the small match, find candidate
         # winning matches and accumulate qualifying target indices.
@@ -3841,6 +3871,9 @@ def _consolidate_small_matches(
                 if target_idx == s_idx:
                     continue
                 if target_idx in consumed_indices:
+                    continue
+                # at most one source per catalog in an association (2026-10-03)
+                if small_cats & {int(x['catalog_id']) for x in matches[target_idx].get('sources', [])}:
                     continue
                 neighbor_sigma = float(flat_sigma[i])
                 if _zone_qualifies(
@@ -3903,6 +3936,10 @@ def _attach_orphans_to_matches(
     tree, match_xyz, flat_match_idx, flat_cat, flat_sigma = tree_data
 
     chord_relaxed = _ang_to_chord(relaxed_threshold_arcsec)
+    # catalogs present in each match: an association holds at most one source
+    # per catalog (paper Sect. 3.3.2), so a match that already has the orphan's
+    # catalog cannot take it (2026-10-03).
+    match_cats = [{int(s['catalog_id']) for s in m.get('sources', [])} for m in matches]
 
     keep_unmatched: List[Dict] = []
     n_attached = 0
@@ -3937,23 +3974,29 @@ def _attach_orphans_to_matches(
         # _consolidate_small_matches for the full rationale.
         sep_arcsec = np.degrees(2.0 * np.arcsin(chord_dists / 2.0)) * 3600.0
 
-        candidate_match_idxs: set = set()
+        # Paper Sect. 3.3.7: the test uses the NEAREST cross-catalog member of
+        # each nearby match (2026-10-03; any qualifying member before).
+        nearest: Dict[int, Tuple[float, float]] = {}
         for k, sep in enumerate(sep_arcsec):
             i = int(cross_idxs[k])
             m_idx = int(flat_match_idx[i])
-            neighbor_sigma = float(flat_sigma[i])
-            if _zone_qualifies(
-                float(sep), u_sigma, neighbor_sigma,
-                relaxed_threshold_arcsec, mahalanobis_threshold,
-            ):
-                candidate_match_idxs.add(m_idx)
+            if m_idx not in nearest or sep < nearest[m_idx][0]:
+                nearest[m_idx] = (float(sep), float(flat_sigma[i]))
+        candidate_match_idxs = {
+            m_idx for m_idx, (sep, neighbor_sigma) in nearest.items()
+            if _zone_qualifies(sep, u_sigma, neighbor_sigma,
+                               relaxed_threshold_arcsec, mahalanobis_threshold)
+        }
 
-        if len(candidate_match_idxs) == 1:
-            target = matches[candidate_match_idxs.pop()]
+        # single winner, and the winner must not already hold the orphan's catalog
+        if len(candidate_match_idxs) == 1 and u_cat not in match_cats[next(iter(candidate_match_idxs))]:
+            m_idx = candidate_match_idxs.pop()
+            target = matches[m_idx]
             target.setdefault('sources', []).append(u)
             target.setdefault('astrometric_coincidence_attached_sources', []).append(
                 int(u.get('source_id', -1))
             )
+            match_cats[m_idx].add(u_cat)
             n_attached += 1
         else:
             keep_unmatched.append(u)
@@ -4975,6 +5018,9 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     if 'random_seed' in config:
         random.seed(config['random_seed'])
         np.random.seed(config['random_seed'])
+
+    # Prior completeness f_S (must be set before the worker pool copies config)
+    load_prior_completeness_table(config)
 
     # Step 1: Load catalogs
     print("\n1. Loading catalogs...")

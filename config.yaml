@@ -63,6 +63,10 @@ posterior_probability_threshold: !!float 1e-50
 # acceptance_threshold: !!float 1e-50
 # photo_skip_threshold: !!float 1e-50
 
+# UNSURE flag: an unmatched source is UNSURE when some hypothesis containing it
+# reached match_probability >= this value and none was accepted; otherwise untiered.
+unsure_min_match_probability: !!float 0.1
+
 # Shared-astrometry duplicates: apply a B_total floor of 1e3 to hypotheses below
 # the override radius that are also top-B_total for every source they contain.
 exact_coordinate_match_override: true
@@ -79,6 +83,13 @@ min_bayes_factor_threshold: !!float 1e-30
 search_radius_multiplier: 3.0              # Hypothesis search radius (k-sigma)
 spatial_group_extent_multiplier: 2.5       # Max group extent = 2.5 × search radius
 random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)
+
+# Prior completeness f (Budavári & Szalay 2008): prior odds = rho*/prod(rho_i),
+# rho* = f * min(rho_i). 1.0 = every source of the sparsest catalog has a
+# counterpart (upper bound). A per-catalog-set table from
+# estimate_prior_completeness.py can be given instead:
+# prior_completeness_file: path/to/prior_completeness.json
+prior_completeness: 1.0
 
 # ========== PROCESSING PARAMETERS ==========
 
@@ -139,7 +150,7 @@ astrometric_coincidence_reattach: true
 astrometric_coincidence_relaxed_threshold: 0.1           # arcsec — outer search cutoff (hard ceiling)
 astrometric_coincidence_mahalanobis_threshold: 1.5       # accept if d = sep / √(σ_a² + σ_b²) < this
                                                           # 1.5 ≈ Rayleigh 67% (conservative); 2.0 ≈ 86.5%; 2.45 ≈ 95%
-astrometric_coincidence_consolidate_max_n_cats: 2        # k for Pass 1; 0 disables Pass 1
+astrometric_coincidence_consolidate_max_n_cats: 0        # k for Pass 1; 0 disables Pass 1
 
 # Deprecated 2026-05-09, warn-and-ignore if set: astrometric_coincidence_strict_threshold,
 # astrometric_coincidence_relaxed_sigma_asymmetry (both replaced by the Mahalanobis rule).

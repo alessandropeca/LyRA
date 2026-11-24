@@ -158,32 +158,33 @@ For each hypothesis H the framework computes dimensionless **odds** against the
 null, and converts them to probabilities:
 
 ```
-odds_k = B_n,k × B_phot,k / λ_k
+odds_k = p_pos,k × B_phot,k × π_k
 
 P(H_k | data) = odds_k / (1 + Σ_i odds_i)
 ```
 
-- **B_n** — positional Bayes factor: do the positions agree, given their errors?
+- **p_pos** — positional evidence: do the positions agree, given their errors?
 - **B_phot** — photometric Bayes factor: do the brightnesses and colours agree?
-- **λ** — spurious rate: how likely is an alignment this good purely by chance?
+- **π** — prior odds: how common are true associations of these catalogs,
+  compared with the number of ways to pick one unrelated source from each?
 
 ---
 
 ## 5. The Mathematical Framework
 
 ```
-odds = B_n × B_phot / λ
+odds = p_pos × B_phot × π
 
-  B_n = B_pos × [Ω/(4π)]^(n-1)     dimensionless position Bayes factor
-  λ   = Ω × geo × ∏ρ_i             dimensionless spurious rate
-  Ω   = 4π / (12 nside²)           HEALPix pixel solid angle (sr)
+  p_pos = B_pos / (4π)^(n-1)        positional density      [sr^-(n-1)]
+  π     = ρ* / ∏ρ_i                 prior odds              [sr^(n-1)]
+  ρ*    = f × min(ρ_i)              density of true associations
 
 P(H_i | data) = odds_i / (1 + Σ_j odds_j)
 ```
 
-All three components are pure numbers, so the odds — and hence the posteriors —
-are proper probabilities for any n ≥ 2. The unit bookkeeping is checked at the
-end of §5.3.
+p_pos and π carry inverse units, so the odds — and hence the posteriors — are
+pure numbers and proper probabilities for any n ≥ 2. The unit bookkeeping is
+checked at the end of §5.3.
 
 ### 5.1 The Positional Bayes Factor (B_pos)
 
@@ -231,23 +232,20 @@ spread-out or poorly-measured groups give small B_pos. Because the dependence on
 separation is exponential, position errors matter far more than a linear
 intuition suggests.
 
-#### Prior rescaling to the pixel
+#### From the all-sky Bayes factor to a positional density
 
 With weights evaluated in **radians**, B_pos is the Budavári & Szalay *all-sky*
-Bayes factor: it assumes the true position is uniformly distributed over the
-whole sphere (4π sr). LyRA builds its spurious rate from **per-pixel** source
-densities, so the position prior must be rescaled from the sphere to the pixel:
+Bayes factor: it compares the association hypothesis with one in which each
+source is placed independently and uniformly over the whole sphere (4π sr).
+Dividing out that normalization gives the flat-sky Gaussian density of the
+n − 1 relative offsets:
 
 ```
-B_n = B_pos × [Ω/(4π)]^(n-1)
+p_pos = B_pos / (4π)^(n-1)        [sr^-(n-1)]
 ```
 
-The factor [Ω/(4π)]^(n-1) is itself a pure number — it changes no units. Its
-role is to put the position prior on the same footing as the densities entering
-λ. For n = 2 the pixel area cancels in the final odds, so results are
-independent of the chosen HEALPix resolution; for n ≥ 3 a residual Ω^(n-2)
-survives, correctly reflecting that a multi-way coincidence inside a small patch
-of sky is rarer than the same coincidence inside a large one.
+p_pos is not yet a probability: it becomes one only when multiplied by a prior
+expressed per unit solid angle, which is what §5.3 supplies.
 
 ### 5.2 The Photometric Bayes Factor (B_phot)
 
@@ -277,46 +275,74 @@ characteristic regions of colour space (X-ray-bright and optically blue for
 AGN, X-ray-bright and red for low-mass X-ray binaries), while random pairs show
 no such correlation.
 
-### 5.3 The Spurious Association Rate (λ)
+### 5.3 The Prior: How Common Are True Associations?
 
-> *How often would n unrelated sources line up this well by pure chance?*
+> *Before looking at the positions, how likely is it that one source picked from
+> each catalog is the same object?*
+
+Over a patch of sky of area A, catalog i holds Nᵢ = ρᵢA sources and N* = ρ*A
+true n-way associations exist. A randomly chosen n-tuple (one source per
+catalog) is a true association with probability (Budavári & Szalay 2008)
 
 ```
-λ = Ω × geo × ∏ρᵢ
-
-  Ω    = 4π/(12 nside²)                          pixel solid angle (sr)
-  geo  = [π × Σσᵢ² × k²]^(n-1) / (n-1)!          search volume (sr^(n-1))
-  ∏ρᵢ  = product of local per-catalog densities  (sr^(-n))
-  σᵢ   in radians;  k = search radius multiplier
+P₀ = N* / ∏Nᵢ = ρ* / (∏ρᵢ × A^(n-1))
 ```
 
-**Unit check**: sr × sr^(n-1) × sr^(-n) = 1 — dimensionless for every n.
+Combining with the positional evidence measured against the same area, the
+area cancels for every n:
+
+```
+π = ρ* / ∏ρᵢ                  [sr^(n-1)]
+ρ* = f × min(ρᵢ)
+
+  ρᵢ = local density of catalog i (sources / HEALPix pixel area), taken in the
+       pixel where source i lies
+  f  = prior completeness: the fraction of the sparsest catalog's sources that
+       truly have counterparts in all the other catalogs of the set (f ≤ 1)
+```
+
+**Unit check**: p_pos × π = sr^-(n-1) × sr^(n-1) = 1 — dimensionless for
+every n. Neither the pixel area nor any search radius enters the odds, so the
+results do not depend on the HEALPix resolution or on the radius used to
+collect candidates.
 
 | Quantity | Meaning |
 |----------|---------|
-| **geo** | The positional volume within which n sources could align |
-| **∏ρᵢ** | Density of opportunities to find one source from each catalog |
-| **Ω** | The local sky area over which densities are measured |
-| **λ ≪ 1** | Chance alignments are rare here — a good match is meaningful |
-| **λ ≫ 1** | The field is crowded — good-looking alignments are expected |
+| **∏ρᵢ** | Number of ways to pick one unrelated source from each catalog |
+| **ρ*** | Number of true associations: at most one per source of the sparsest catalog |
+| **f** | How many of those actually exist, as a fraction |
+| **π small** | Crowded field — a good-looking alignment is easily produced by chance |
+| **π large** | Sparse field — even a modest alignment is meaningful |
 
-The (n-1)! divisor accounts for the fact that the ordering of the associated
-sources carries no meaning.
+Because ρ* contains min(ρᵢ), the density of the sparsest catalog cancels: for a
+pair, π = f/ρ_dense, the chance of finding an unrelated counterpart from the
+*denser* catalog is what the evidence must overcome. Each additional member of
+a hypothesis divides π by its catalog's density, so a larger association is
+favoured only if the new member's positional (and photometric) evidence beats
+the chance of finding such a source nearby.
 
-λ enters the odds as a divisor, so it acts as the **prior**: with prior match
-probability P_prior = 1/(1+λ), the prior odds are exactly 1/λ. Positional and
-photometric evidence must overcome it. When B_n × B_phot > λ the association is
-favoured; when it is smaller, chance is the better explanation.
+**Choosing f.** f = 1 (every source of the sparsest catalog has a counterpart)
+is an upper bound and the natural starting value. Budavári & Szalay (2008,
+Sect. V.3) fix it self-consistently: the sum of the match probabilities over
+accepted associations of a catalog set must equal the number of true
+associations of that set. Starting from f = 1, one estimates f per catalog set
+from a completed run and iterates until it stops changing; sets with too few
+accepted associations are pooled by number of catalogs.
 
-**B_n and λ answer different questions.** B_n asks *"do these particular
-positions agree?"*, using separations and errors. λ asks *"could an agreement
-like this happen here by accident?"*, using densities, errors and area. Neither
-is sufficient alone — §8 shows the same positions yielding opposite conclusions
-in two different density regimes.
+π enters the odds as a multiplier, so the odds p_pos × B_phot × π are the
+**posterior odds** of the association against the null: a Bayes factor times
+the prior odds.
 
-**References**: Pineau et al. (2017, A&A, 597, A89, Eq. 74) for the geometric
-factor; Budavári & Szalay (2008, ApJ, 679, 301) for the Bayesian framework;
-Sutherland & Saunders (1992, MNRAS, 259, 413) for the likelihood-ratio method.
+**p_pos and π answer different questions.** p_pos asks *"do these particular
+positions agree?"*, using separations and errors. π asks *"how often would one
+source from each of these catalogs be the same object here?"*, using densities.
+Neither is sufficient alone — §8 shows the same positions yielding different
+conclusions in two different density regimes.
+
+**References**: Budavári & Szalay (2008, ApJ, 679, 301) for the Bayesian
+framework and the self-consistent prior; Pineau et al. (2017, A&A, 597, A89)
+for the multi-catalog χ²; Sutherland & Saunders (1992, MNRAS, 259, 413) for the
+likelihood-ratio method.
 
 ---
 
@@ -364,18 +390,19 @@ common position.
 4. The 2^(n-1) factor accounts for 2 degrees of freedom per additional source.
 5. **Units**: the χ² exponent is unit-free — separations and errors may be in
    any consistent unit. The prefactor (∏wᵢ)/(∑wᵢ) is **not** unit-free: it
-   carries sr^-(n-1). Weights must therefore be evaluated in radians for B_pos
-   to be the all-sky Bayes factor that the [Ω/(4π)]^(n-1) rescaling assumes.
+   carries sr^-(n-1). Weights must therefore be evaluated in radians, so that
+   B_pos is the all-sky Bayes factor and p_pos = B_pos/(4π)^(n-1) carries the
+   units that the densities in π cancel.
 
 ### 6.2 Posterior probabilities
 
 For each hypothesis:
 
 ```
-odds_k = B_n,k × B_phot,k / λ_k
+odds_k = p_pos,k × B_phot,k × π_k
 ```
 
-Since prior odds = 1/λ, this product is the **posterior odds** of H_k against
+Since π is the prior odds, this product is the **posterior odds** of H_k against
 the null — a Bayes factor multiplied by a prior, not a Bayes factor by itself.
 Evidence combines multiplicatively; only in log space does it add.
 
@@ -433,7 +460,7 @@ components make it computable at survey scale.
 
 The sky is divided into equal-area **HEALPix** pixels, which makes processing
 parallel (pixels are independent), makes densities local (each pixel supplies
-its own ρᵢ for λ), and bounds memory.
+its own ρᵢ for the prior), and bounds memory.
 
 Sources near a pixel edge would otherwise lose counterparts that fall just over
 the boundary, so each pixel is processed together with a **buffer zone** drawn
@@ -535,7 +562,7 @@ then dropped even when it sits sub-arcsecond from the others. The framework is
 not wrong here: the positional evidence really is weak. But the *empirical*
 probability of two unrelated sources landing within a fraction of an arcsecond
 is minuscule at any realistic density, and that is knowledge the marginal
-density prior λ does not encode.
+density prior does not encode.
 
 Both cases are handled outside the Bayesian machinery rather than by distorting
 it: a floor for shared-astrometry duplicates, and an optional post-hoc pass that
@@ -557,29 +584,29 @@ matches can always be separated in analysis.
 
 Three sources in one spatial group:
 
-| Source | RA | Dec | σ | Photometry |
-|--------|-----|-----|-----|------------|
-| X-ray | 150.123° | +2.456° | 2.0″ | F = 1.2×10⁻¹⁴ erg cm⁻² s⁻¹ |
-| Optical | 150.125° | +2.459° | 0.5″ | r = 19.3 |
-| Infrared | 150.121° | +2.454° | 1.0″ | K = 17.8 |
+| Source | σ | Photometry |
+|--------|-----|------------|
+| X-ray | 2.0″ | F = 1.2×10⁻¹⁴ erg cm⁻² s⁻¹ |
+| Optical | 0.5″ | r = 19.3 |
+| Infrared | 1.0″ | K = 17.8 |
 
 Pairwise separations: X–O = 3.7″, X–I = 2.8″, O–I = 4.2″.
 
 Four hypotheses compete (plus the null): the three pairs, and the 3-way
-association. Take nside = 512 (Ω = 3.99×10⁻⁶ sr), k = 3.0, and photometric
-Bayes factors of 2.5 (X–O), 1.8 (X–I) and 3.2 (O–I).
+association. Take photometric Bayes factors of 2.5 (X–O), 1.8 (X–I) and 3.2
+(O–I), so 14.4 for the 3-way, and f = 1.
 
 ### Positional evidence
 
 The χ² is computed about the weighted mean; weights are evaluated in radians so
-that B_pos is the all-sky Bayes factor, then rescaled to the pixel.
+that B_pos is the all-sky Bayes factor, and p_pos = B_pos/(4π)^(n-1).
 
-| Hypothesis | n | χ² | B_pos (sr^-(n-1)) | B_n |
-|------------|---|-----|-------------------|-----|
-| H₁ X+O | 2 | 3.22 | 4.00×10⁹ | 1.27×10³ |
-| H₂ X+I | 2 | 1.57 | 7.77×10⁹ | 2.47×10³ |
-| H₃ O+I | 2 | 14.11 | 5.87×10⁷ | 1.87×10¹ |
-| H₄ X+O+I | 3 | 16.42 | 3.75×10¹⁷ | 3.79×10⁴ |
+| Hypothesis | n | χ² | B_pos | p_pos (sr^-(n-1)) |
+|------------|---|-----|-------|-------------------|
+| H₁ X+O | 2 | 3.22 | 4.00×10⁹ | 3.18×10⁸ |
+| H₂ X+I | 2 | 1.57 | 7.77×10⁹ | 6.18×10⁸ |
+| H₃ O+I | 2 | 14.11 | 5.87×10⁷ | 4.67×10⁶ |
+| H₄ X+O+I | 3 | 16.42 | 3.75×10¹⁷ | 2.37×10¹⁵ |
 
 Note H₃: the optical and infrared sources are the two most precisely measured,
 so their 4.2″ separation is by far the hardest to explain — the largest χ² of
@@ -590,37 +617,43 @@ is exactly the discrimination a fixed matching radius cannot provide.
 
 Now the same positions in two different fields. Only the densities change.
 
-**A deep field** — 10³ X-ray, 2×10⁵ optical, 10⁵ infrared sources per deg²:
+**A sparse field** — 10³ X-ray, 2×10³ optical, 10³ infrared sources per deg²:
 
-| Hypothesis | λ | odds | P(H) |
-|------------|-----|------|------|
-| H₁ X+O | 24.3 | 1.3×10² | 0.004 |
-| H₂ X+I | 14.3 | 3.1×10² | 0.010 |
-| H₃ O+I | 7.2×10² | 0.08 | 0.000 |
-| **H₄ X+O+I** | 17.2 | **3.2×10⁴** | **0.986** |
+| Hypothesis | π (sr^(n-1)) | odds | P(H) |
+|------------|--------------|------|------|
+| H₁ X+O | 1.5×10⁻⁷ | 1.2×10² | 0.059 |
+| H₂ X+I | 3.0×10⁻⁷ | 3.4×10² | 0.165 |
+| H₃ O+I | 1.5×10⁻⁷ | 2.3 | 0.001 |
+| **H₄ X+O+I** | 4.6×10⁻¹⁴ | **1.6×10³** | **0.774** |
 | H₀ (null) | — | — | 0.000 |
 
 **A crowded field** — every density 50× higher, everything else identical:
 
-| Hypothesis | λ | odds | P(H) |
-|------------|-----|------|------|
-| H₁ X+O | 6.1×10⁴ | 0.05 | 0.037 |
-| H₂ X+I | 3.6×10⁴ | 0.12 | 0.087 |
-| H₃ O+I | 1.8×10⁶ | 3×10⁻⁵ | 0.000 |
-| H₄ X+O+I | 2.2×10⁶ | 0.25 | 0.177 |
-| **H₀ (null)** | — | — | **0.699** |
+| Hypothesis | π (sr^(n-1)) | odds | P(H) |
+|------------|--------------|------|------|
+| H₁ X+O | 3.0×10⁻⁹ | 2.4 | 0.223 |
+| **H₂ X+I** | 6.1×10⁻⁹ | **6.8** | **0.623** |
+| H₃ O+I | 3.0×10⁻⁹ | 0.05 | 0.004 |
+| H₄ X+O+I | 1.9×10⁻¹⁷ | 0.63 | 0.058 |
+| H₀ (null) | — | — | 0.092 |
 
 ### Reading the result
 
-In the deep field the 3-way association is overwhelming (98.6%). Its B_pos is
-not the largest per source — the 3-way χ² is the highest of the four — but a
-chance triple alignment is so much rarer than a chance pair that the ratio
-B_n/λ still favours it decisively. This is why 3-way and higher matches are
-intrinsically more trustworthy than 2-way ones.
+In the sparse field the 3-way association wins (77%). Its χ² is the highest of
+the four, but adding the third source multiplies the positional density by far
+more than the prior loses: each extra member divides π only by its own
+catalog's density, which here is low.
 
-In the crowded field the *same measurements* now most likely mean nothing: the
-null hypothesis takes 70% of the probability. Nothing about the positions
-changed; only the number of ways to be coincidentally close did.
+In the crowded field the *same measurements* lead to a different answer. Every
+extra member now costs a factor 50 more in π, and the optical source, the one
+that disagrees most with the others, no longer earns its place: the X-ray +
+infrared pair takes 62%, the 3-way drops to 6%, and the null rises to 9%.
+Nothing about the positions changed; only the number of ways to be
+coincidentally close did.
+
+Note that the X-ray density never enters: it is the sparsest catalog, so it
+cancels between ρ* and ∏ρᵢ. What matters is how easy it is to find an
+unrelated counterpart from the *denser* catalogs.
 
 No fixed matching radius can reproduce this behaviour — which is the entire
 argument for the Bayesian treatment.
@@ -640,20 +673,21 @@ hypotheses that genuinely compete with it:
 | **SECURE** | p ≥ 0.9, or p ≥ 0.5 with n ≥ 3 catalogs |
 | **RELIABLE** | p ≥ 0.5, or p ≥ 0.1 with n ≥ 3 catalogs |
 | **POSSIBLE** | p ≥ 0.1 for a 2-way match |
-| **UNSURE** | unmatched, though associations for it *were* evaluated |
+| **UNSURE** | unmatched, though a credible association for it *was* evaluated |
 
 **Why n-way matters**: a 3-way alignment is far less likely to occur by chance
 than a 2-way one, which is why a 3-way match earns a higher tier at the same
-probability. The worked example shows this quantitatively — the 3-way had the
-worst χ² of the four hypotheses and still won by four orders of magnitude in
-odds.
+probability. The worked example shows this quantitatively — in the sparse field
+the 3-way had the worst χ² of the four hypotheses and still won.
 
-**The UNSURE tier is structural, not a threshold.** A source is UNSURE when it
-appeared in at least one multi-source hypothesis and none of those hypotheses
-was accepted: an association was genuinely considered and rejected. A source
-with no tier at all is a different case — no counterpart was ever considered for
-it, because nothing lay within reach. The distinction is useful: UNSURE marks
-where the method looked and declined, untiered marks where it never looked.
+**The UNSURE tier is evidence-based.** A source is UNSURE when it appeared in
+at least one multi-source hypothesis with a credible match probability
+(odds/(1+odds) ≥ 0.1 by default) and no association containing it was
+accepted: a plausible counterpart existed but lost. A source with no tier at
+all had no credible candidate — either nothing lay within reach, or everything
+within reach was hopeless. Because the criterion uses the evidence rather than
+the mere presence of a nearby source, the label does not depend on how large a
+search radius was used.
 
 ### Which probability to use
 
@@ -678,10 +712,10 @@ a probability from three ingredients:
 
 ```
 B_pos = 2^(n-1) × √[det(Σ)/∏det(Vᵢ)] × exp(-χ²/2)     all-sky, radians
-B_n   = B_pos × [Ω/(4π)]^(n-1)                         prior rescaled to the pixel
+p_pos = B_pos / (4π)^(n-1)                             positional density
 B_phot = ∏ q(mᵢ,mⱼ) / n(mᵢ,mⱼ)                         photometric evidence
-λ     = Ω × geo × ∏ρᵢ                                  chance-alignment rate
-odds  = B_n × B_phot / λ                               posterior odds vs null
+π     = f × min(ρᵢ) / ∏ρᵢ                              prior odds
+odds  = p_pos × B_phot × π                             posterior odds vs null
 P(H)  = odds / (1 + ∑ odds)                            proper probability
 ```
 
