@@ -59,6 +59,8 @@ python lyra_main.py config.yaml
 python estimate_prior_completeness.py --config config.yaml   # writes <output_dir>/prior_completeness.json
 ```
 
+Catalog sets with at least 20 accepted associations get their own f (Poisson precision better than 0.1 dex); the others share one f per number of catalogs, measured from all of them together. With `density_estimator: split` the script uses the local densities LyRA wrote to `<output_dir>/source_local_density.parquet`.
+
 Set `prior_completeness_file:` to that JSON and re-run LyRA; the report says whether the re-run is needed (it warns when more than 0.5% of matched entries would change). Uses `numba` if installed, else pure Python.
 
 5. **Optional — quality flags**, after the final LyRA run. Adds flag columns to `lyra_catalog.parquet` in place (and to its `lyra_catalog.csv` copy, if present); use `--out` to write a separate file instead:
@@ -115,6 +117,9 @@ several of these; it is the better starting point for a real run.
 | `unsure_min_match_probability` | Minimum `match_probability` a rejected candidate must reach to make its sources UNSURE | `0.1` |
 | `prior_completeness` | Prior completeness f: true-association density ρ* = f × min(ρ_i). `1.0` = every source of the sparsest catalog has a counterpart (upper bound) | `1.0` |
 | `prior_completeness_file` | Optional JSON table of f per catalog set (keys = catalog file names); overrides `prior_completeness` | none |
+| `density_estimator` | Local density ρ_i of the prior: `pixel` (sources in the HEALPix pixel / pixel area) or `split` (adaptive cell, split while the sub-pixel counts reject uniformity) | `pixel` in code, `split` in `config.yaml` |
+| `density_split_p` | Significance of the uniformity test for a split (`split` only) | `0.0027` (3σ) |
+| `density_cap_factor` | Smallest cell side, in units of the catalog's median positional error (`split` only) | `10.0` |
 | `min_bayes_factor_threshold` | Early-exit floor on positional B_pos | `1e-6` |
 
 ### Spatial grouping and parallelism

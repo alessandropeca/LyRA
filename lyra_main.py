@@ -43,6 +43,8 @@ from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.special import gammaln
+from scipy.stats import chi2 as _chi2_dist
 import pyarrow as pa
 import pyarrow.parquet as pq
 import matplotlib.pyplot as plt
@@ -55,6 +57,9 @@ _bayesian_worker_config = None
 _bayesian_worker_photometric_distributions = None
 _bayesian_worker_pixel_densities = None
 _bayesian_worker_pixel_coverage = None
+# density_estimator 'split' (2026-11-29): (rho per source, flat; per-catalog offsets), index
+# offsets[catalog_id] + source_id. Set by _init_bayesian_worker; None = per-pixel densities.
+_local_density = None
 LOG_4PI = np.log(4.0 * np.pi)  # full-sky solid angle; the odds contain no pixel area (2026-09-28)
 
 # Pre-computed factorial lookup table (n=0..200) — avoids repeated factorial() calls in hot path
@@ -202,6 +207,13 @@ def load_and_validate_config(config_path: str) -> Dict:
         config.setdefault('save_plots', False)
         config.setdefault('spatial_group_extent_multiplier', 2.5)
         config.setdefault('random_pair_separation_multiplier', 2.5)
+        # Local density estimator of the prior (2026-11-29): 'pixel' = n / pixel area (until
+        # the 2026-11-13 release), 'split' = adaptive split-test cell (compute_split_local_densities)
+        config.setdefault('density_estimator', 'pixel')
+        config.setdefault('density_split_p', 0.0027)
+        config.setdefault('density_cap_factor', 10.0)
+        if config['density_estimator'] not in ('pixel', 'split'):
+            raise ValueError(f"density_estimator must be 'pixel' or 'split', not {config['density_estimator']!r}")
 
         # Output column defaults (for 100+ catalog scalability)
         config.setdefault('output_columns', config.get('magnitude_columns', []))
@@ -397,6 +409,9 @@ def display_detailed_config(config: Dict) -> bool:
     print(f"  • Position errors: {config['position_errors']}")
     print(f"  • Angular resolutions: {config.get('angular_resolutions', 'Not specified')}")
     print(f"  • HEALPix nside: {config['healpix_nside']}")
+    print(f"  • Local density estimator: {config.get('density_estimator', 'pixel')}"
+          + (f" (p < {config.get('density_split_p', 0.0027)}, cap {config.get('density_cap_factor', 10.0)} x median pos_error)"
+             if config.get('density_estimator', 'pixel') == 'split' else ""))
     print(f"  • Search radius multiplier: {config['search_radius_multiplier']}")
     print(f"  • Acceptance threshold (Phase 3, match_probability): {config['acceptance_threshold']}")
     print(f"  • UNSURE flag: structural (evaluated but unmatched); no threshold")
@@ -1466,6 +1481,114 @@ def source_density(pixel_densities, pixel_id: int, cat_id: int) -> float:
     return max(rho, 1e-10)
 
 
+# ---------------- adaptive local density (density_estimator: split, 2026-11-29) ----------------
+# rho_i is measured in a HEALPix cell that adapts to the distribution of catalog i: starting from
+# the healpix_nside pixel of source i, the cell is replaced by its sub-pixel containing source i
+# whenever the counts of catalog i in its 4 sub-pixels are inconsistent with a uniform density
+# (p < density_split_p; exact multinomial test of the Pearson statistic, Radlow & Alf 1975, for
+# parent counts <= _SPLIT_EXACT_NMAX, chi2 with 3 dof above). No split makes the cell side smaller
+# than density_cap_factor x the catalog's median positional error. rho_i = count / cell area.
+# Validated in analysis (shifted-position test): obs/pred of chance neighbours 1.01-1.04 inside
+# footprints, vs 1.24 for the per-pixel estimator.
+_SPLIT_EXACT_NMAX = 60
+_SPLIT_MAX_ORDER = 16          # absolute limit (cell side 3.2"); the positional cap binds first
+
+
+def _exact_multinomial_tables(nmax: int) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
+    """For n = 1..nmax counts in 4 equiprobable cells: the Pearson statistic of every outcome
+    in decreasing order and the cumulative probability P(X2 >= value) under uniformity."""
+    tables = {}
+    for n in range(1, nmax + 1):
+        c = np.array([t for t in product(range(n + 1), repeat=3) if sum(t) <= n], dtype=np.int64)
+        c = np.column_stack([c, n - c.sum(1)])
+        logp = gammaln(n + 1) - gammaln(c + 1).sum(1) - n * np.log(4.0)
+        x2 = ((c - n / 4.0) ** 2).sum(1) / (n / 4.0)
+        o = np.argsort(-x2, kind='stable')
+        tables[n] = (x2[o], np.cumsum(np.exp(logp[o])))
+    return tables
+
+
+def _split_pvalues(n: np.ndarray, x2: np.ndarray, tables: Dict) -> np.ndarray:
+    """p-value of uniformity for parent counts n and Pearson statistics x2 (4 cells)."""
+    p = np.ones(len(n))
+    for v in np.unique(n):
+        if 1 <= v <= _SPLIT_EXACT_NMAX:
+            m = n == v
+            xs, ps = tables[int(v)]
+            k = np.searchsorted(-xs, -x2[m] + 1e-9, side='right') - 1   # last outcome with X2 >= x2
+            p[m] = np.where(k >= 0, ps[np.clip(k, 0, None)], 0.0)
+    big = n > _SPLIT_EXACT_NMAX
+    p[big] = _chi2_dist.sf(x2[big], 3)
+    return p
+
+
+def compute_split_local_densities(catalogs: List[pd.DataFrame], config: Dict) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-source local density (sr^-1) by the split test (see block comment above).
+
+    Returns (flat, offsets): rho of source (catalog c, source_id s) is flat[offsets[c] + s].
+    Densities are computed on the de-duplicated catalogs, i.e. exactly the sources LyRA matches.
+    """
+    nside = int(config['healpix_nside'])
+    l0 = int(round(np.log2(nside)))
+    if 2 ** l0 != nside:
+        raise ValueError("density_estimator 'split' needs healpix_nside to be a power of 2")
+    lmax = _SPLIT_MAX_ORDER
+    p_thr = float(config.get('density_split_p', 0.0027))
+    cap_factor = float(config.get('density_cap_factor', 10.0))
+    area = np.array([4 * np.pi / (12 * 4 ** L) for L in range(lmax + 1)])
+    side_arcsec = np.degrees(np.sqrt(area)) * 3600.0
+    hp = HEALPix(nside=2 ** lmax, order='nested', frame='icrs')
+    tables = _exact_multinomial_tables(_SPLIT_EXACT_NMAX)
+    n_cat = len(config['catalog_files'])
+    sizes = np.zeros(n_cat, dtype=np.int64)
+    per_cat = {}
+    n_refined = n_total = 0
+    for df in catalogs:
+        if len(df) == 0:
+            continue
+        cat = int(df['catalog_id'].iloc[0])
+        if not np.array_equal(df['source_id'].values, np.arange(len(df))):
+            raise ValueError(f"catalog {cat}: source_id is not 0..n-1")
+        pid = hp.lonlat_to_healpix(Longitude(df['ra'].values, unit=u.deg),
+                                   Latitude(df['dec'].values, unit=u.deg)).astype(np.int64)
+        allowed = np.flatnonzero(side_arcsec[:lmax + 1] >= cap_factor * float(np.median(df['pos_error'].values)))
+        lcap = int(min(lmax, max(l0, allowed.max()))) if len(allowed) else l0
+        counts = {L: np.unique(pid >> (2 * (lmax - L)), return_counts=True) for L in range(l0, lcap + 1)}
+
+        def look(L, ids):
+            u_, c_ = counts[L]
+            j = np.clip(np.searchsorted(u_, ids), 0, len(u_) - 1)
+            return np.where(u_[j] == ids, c_[j], 0)
+
+        lev = np.full(len(pid), l0, dtype=np.int64)
+        cnt = look(l0, pid >> (2 * (lmax - l0)))
+        active = np.ones(len(pid), dtype=bool)
+        for L in range(l0, lcap):
+            idx = np.flatnonzero(active)
+            if idx.size == 0:
+                break
+            cid = pid[idx] >> (2 * (lmax - L))
+            ch = np.stack([look(L + 1, 4 * cid + k) for k in range(4)])
+            e = cnt[idx] / 4.0
+            x2 = ((ch - e) ** 2).sum(0) / e
+            go = _split_pvalues(cnt[idx], x2, tables) < p_thr
+            mv = idx[go]
+            lev[mv] = L + 1
+            cnt[mv] = look(L + 1, pid[mv] >> (2 * (lmax - L - 1)))
+            active[idx[~go]] = False
+        per_cat[cat] = cnt / area[lev]
+        sizes[cat] = len(df)
+        n_refined += int((lev > l0).sum())
+        n_total += len(df)
+    offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    flat = np.zeros(int(offsets[-1]), dtype=np.float64)
+    for cat, rho in per_cat.items():
+        flat[offsets[cat]:offsets[cat + 1]] = rho
+    print(f"  Split-test local densities: {n_total:,} sources, refined below Nside {nside} "
+          f"for {n_refined:,} ({n_refined / max(n_total, 1):.2%}); p < {p_thr}, cap {cap_factor:g} x median pos_error")
+    return flat, offsets
+
+
 def calculate_log_prior_odds(sources: List[Dict], config: Dict, pixel_densities: Dict,
                              group_arrays: Optional[Dict] = None,
                              indices: Optional[np.ndarray] = None) -> float:
@@ -1495,8 +1618,13 @@ def calculate_log_prior_odds(sources: List[Dict], config: Dict, pixel_densities:
         densities = group_arrays['density_per_source'][indices]
         cats = group_arrays['cat_id'][indices]
     else:
-        densities = np.array([source_density(pixel_densities, int(s['pixel']), int(s['catalog_id']))
-                              for s in sources], dtype=np.float64)
+        if _local_density is not None:
+            flat, offs = _local_density
+            densities = np.array([flat[offs[int(s['catalog_id'])] + int(s['source_id'])]
+                                  for s in sources], dtype=np.float64)
+        else:
+            densities = np.array([source_density(pixel_densities, int(s['pixel']), int(s['catalog_id']))
+                                  for s in sources], dtype=np.float64)
         cats = [s['catalog_id'] for s in sources]
     if n < 2:
         return 0.0
@@ -1892,8 +2020,14 @@ def _init_bayesian_worker(config, shared_data_dir):
     """Worker initializer: mmap shared read-only data from disk (zero-copy — one
     kernel-page-cache copy across ALL workers, not one private copy per worker)."""
     global _bayesian_worker_config, _bayesian_worker_photometric_distributions
-    global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage
+    global _bayesian_worker_pixel_densities, _bayesian_worker_pixel_coverage, _local_density
     _bayesian_worker_config = config
+    ld_path = os.path.join(shared_data_dir, 'local_density_flat.npy')
+    if os.path.exists(ld_path):
+        _local_density = (np.load(ld_path, mmap_mode='r'),
+                          np.load(os.path.join(shared_data_dir, 'local_density_offsets.npy')))
+    else:
+        _local_density = None
     _bayesian_worker_pixel_densities = MmapPixelMap(
         os.path.join(shared_data_dir, 'pixel_densities.bin'),
         os.path.join(shared_data_dir, 'pixel_densities.meta.json'),
@@ -2790,7 +2924,11 @@ def _build_group_arrays(spatial_group: List[Dict], config: Dict, pixel_id: int,
     # (boundary-buffer members come from neighbouring pixels). Pre-resolving here
     # keeps the prior hot path a pure fancy-index slice.
     density_per_source = np.full(n, 1.0, dtype=np.float64)
-    if pixel_densities is not None:
+    if _local_density is not None:
+        # density_estimator 'split': per-source adaptive density (2026-11-29)
+        flat, offs = _local_density
+        density_per_source = np.asarray(flat[offs[cat_id_arr] + src_id_arr], dtype=np.float64)
+    elif pixel_densities is not None:
         cache: Dict[Tuple[int, int], float] = {}
         for i, s in enumerate(spatial_group):
             key = (int(s['pixel']), int(cat_id_arr[i]))
@@ -5027,6 +5165,22 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     catalogs, log_conversions, log10_converted_columns = load_catalogs(config)
     print(f"Catalog loaded ✅")
 
+    # Step 1b: adaptive local densities for the prior (density_estimator 'split', 2026-11-29).
+    # Written to output_dir for Stage 4.5 (estimate_prior_completeness.py), which must use the
+    # same densities, and handed to the workers through shared_data_dir below.
+    local_density = None
+    if config.get('density_estimator', 'pixel') == 'split':
+        print("\n1b. Computing split-test local densities...")
+        local_density = compute_split_local_densities(catalogs, config)
+        Path(config['output_dir']).mkdir(parents=True, exist_ok=True)
+        flat_ld, offs_ld = local_density
+        cat_ld = np.repeat(np.arange(len(offs_ld) - 1), np.diff(offs_ld))
+        pq.write_table(pa.table({'catalog_id': cat_ld.astype(np.int32),
+                                 'source_id': (np.arange(len(flat_ld)) - offs_ld[cat_ld]).astype(np.int64),
+                                 'local_density': flat_ld}),
+                       os.path.join(config['output_dir'], 'source_local_density.parquet'))
+        del cat_ld
+
     # Build real_id lookup map if enabled: {(catalog_id, source_id): real_id_str}
     real_id_map = None
     if config.get('use_catalog_ids', False):
@@ -5095,6 +5249,10 @@ def run_lyra_pipeline(config: Dict) -> pd.DataFrame:
     n_catalogs_shared = len(config['catalog_files'])
     _write_pixel_map_mmap('pixel_densities', pixel_densities, n_catalogs_shared, shared_data_dir)
     _write_pixel_map_mmap('pixel_coverage',  pixel_coverage,  n_catalogs_shared, shared_data_dir)
+    if local_density is not None:
+        np.save(os.path.join(shared_data_dir, 'local_density_flat.npy'), local_density[0])
+        np.save(os.path.join(shared_data_dir, 'local_density_offsets.npy'), local_density[1])
+        del local_density
     _write_photometric_mmap(photometric_distributions, shared_data_dir)
     del photometric_distributions, pixel_densities, pixel_coverage
     gc.collect()

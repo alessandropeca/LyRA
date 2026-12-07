@@ -295,8 +295,13 @@ area cancels for every n:
 π = ρ* / ∏ρᵢ                  [sr^(n-1)]
 ρ* = f × min(ρᵢ)
 
-  ρᵢ = local density of catalog i (sources / HEALPix pixel area), taken in the
-       pixel where source i lies
+  ρᵢ = local density of catalog i around source i: the number of catalog-i
+       sources in a HEALPix cell containing source i, divided by the cell area.
+       With density_estimator: split the cell adapts to the catalog: starting
+       from the pixel of source i, it is replaced by the sub-pixel containing
+       the source as long as the four sub-pixel counts are inconsistent with a
+       uniform density (3σ), and the sub-pixel stays larger than ten times the
+       catalog's median positional uncertainty. With 'pixel' it is the pixel itself.
   f  = prior completeness: the fraction of the sparsest catalog's sources that
        truly have counterparts in all the other catalogs of the set (f ≤ 1)
 ```

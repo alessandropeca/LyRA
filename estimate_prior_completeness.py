@@ -25,8 +25,16 @@ Per iteration:
   5. f_S = clip(N_S / E_S, F_MIN, 1) for sets with >= MIN_COUNT accepted
      associations; the rarer sets are pooled by number of catalogs n and get
      f_n = clip(sum N_S / sum E_S, F_MIN, 1) over the rare sets with n catalogs
-     (since 2026-10-03; before, the N_S-weighted median of the estimated sets)
+     (since 2026-10-03; before, the N_S-weighted median of the estimated sets).
+     2026-11-30: MIN_COUNT 30 -> 20 (f_S measured to better than 0.1 dex, comparable to the
+     precision of the local densities) and no floor (F_MIN is a numerical guard); tested offline
+     on BAT/BASS, 4FGL/4LAC, 3LAC, eRASS1, Stripe 82X DR3 and C-COSMOS counterparts (NEW_CHANGES.md).
 until the N-weighted mean |delta log10 f| < TOL_DEX, or MAX_ITER.
+
+rho_i (2026-11-29): with density_estimator 'split' in the run config, the per-source
+densities are read from the run's output_dir/source_local_density.parquet (written by
+LyRA, adaptive split-test cells), so both use identical values; with 'pixel' they are
+rebuilt as sources in the pixel / pixel area. E_S always uses the pixel counts.
 
 The first iteration starts from the table the run itself used, so the report
 also says whether that run was already self-consistent.
@@ -65,8 +73,9 @@ from astropy_healpix import HEALPix
 RUN_CONFIG = "config.yaml"
 TABLE_OUT = CSV_OUT = None   # set in main() from --out-dir
 
-MIN_COUNT = 30        # accepted associations needed to estimate f_S of a set
-F_MIN = 1e-3          # floor on f_S (a set that is observed is never impossible)
+MIN_COUNT = 20        # accepted associations needed to estimate f_S of a set: Poisson precision
+                      # 0.434/sqrt(20) = 0.097 dex, i.e. f_S to better than 0.1 dex (2026-11-30; was 30)
+F_MIN = 1e-12         # numerical guard only (2026-11-30; was a floor of 1e-3 that set every pooled value)
 TOL_DEX = 0.002       # convergence: N-weighted mean |delta log10 f_S|
 MAX_ITER = 8
 LOG4PI = np.log(4.0 * np.pi)
@@ -270,17 +279,33 @@ def main():
     row_of[src.cat.values.astype(np.int64) * M + src.sid.values] = np.arange(len(src))
     mcat = enc // shift
     mrow = row_of[mcat * M + enc % shift]
-    del row_of
     assert (mrow >= 0).all(), "hypothesis member not found among rebuilt input sources"
+    mrho = None
+    if cfg.get("density_estimator", "pixel") == "split":
+        ld = pq.read_table(out_dir + "source_local_density.parquet").to_pandas()
+        rows = row_of[ld.catalog_id.values.astype(np.int64) * M + ld.source_id.values]
+        assert (rows >= 0).all() and len(ld) == len(src), "LyRA local densities do not match the rebuilt sources"
+        rho_src = np.full(len(src), np.nan)
+        rho_src[rows] = ld.local_density.values
+        assert np.isfinite(rho_src).all() and (rho_src > 0).all()
+        mrho = rho_src[mrow]
+        log(f"densities: split-test values read from LyRA ({len(ld):,} sources)")
+        del ld, rows, rho_src
+    del row_of
     mpix = src.pix.values[mrow]
     del mrow, src
     dkey = dens.pix.values * 256 + dens.cat.values.astype(np.int64)
     o = np.argsort(dkey)
     dkey, drho = dkey[o], dens.rho.values[o]
-    key = mpix * 256 + mcat
-    j = np.minimum(np.searchsorted(dkey, key), len(dkey) - 1)
-    lr = np.log(np.maximum(np.where(dkey[j] == key, drho[j], 0.0), 1e-10))
-    del j, key, o
+    if mrho is not None:
+        lr = np.log(mrho)
+        del mrho
+    else:
+        key = mpix * 256 + mcat
+        j = np.minimum(np.searchsorted(dkey, key), len(dkey) - 1)
+        lr = np.log(np.maximum(np.where(dkey[j] == key, drho[j], 0.0), 1e-10))
+        del j, key
+    del o
     n_floor = int((lr <= np.log(1e-10) + 1e-9).sum())
     log(f"per-member own-pixel densities: floor hit for {n_floor} members (expected 0)")
     sum_lr = np.add.reduceat(lr, starts)

@@ -91,6 +91,16 @@ random_pair_separation_multiplier: 2.5     # Min random pair separation for n(m)
 # prior_completeness_file: path/to/prior_completeness.json
 prior_completeness: 1.0
 
+# Local density rho_i of the prior (2026-11-29). 'pixel' = sources of catalog i in the
+# healpix_nside pixel of source i / pixel area. 'split' = adaptive cell: starting from that
+# pixel, move to the sub-pixel containing the source while the 4 sub-pixel counts reject a
+# uniform density (exact multinomial test; p < density_split_p), never below
+# density_cap_factor x the catalog's median positional error. LyRA writes the values to
+# output_dir/source_local_density.parquet, which estimate_prior_completeness.py reads.
+density_estimator: split
+density_split_p: 0.0027                    # 3 sigma
+density_cap_factor: 10.0                   # minimum cell side = 10 x median pos_error
+
 # ========== PROCESSING PARAMETERS ==========
 
 n_cpus: 32                                 # CPU cores
