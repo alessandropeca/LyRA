@@ -2,6 +2,8 @@
 
 **Likelihood Ratio for Astronomical catalogs** - A Bayesian framework for probabilistic cross-matching of multi-wavelength astronomical catalogs.
 
+> **If you use LyRA, please cite** Peca et al. (2026), *AGN-DB: A Unified Multi-Wavelength Database of Active Galactic Nuclei*, [arXiv:2609.04322](https://arxiv.org/abs/2609.04322). See [Citation](#citation) for the BibTeX entry.
+
 ## Overview
 
 LyRA performs probabilistic source association across multiple astronomical catalogs using Bayesian inference. It handles heterogeneous position uncertainties, incorporates local source density priors, and supports optional photometric evidence.
@@ -51,6 +53,8 @@ Each catalog is a `.parquet` or `.csv` file with RA/Dec in decimal degrees. Ever
 python lyra_main.py config.yaml
 ```
 
+LyRA prints the settings and asks `Proceed with these settings? (Y/n)`. For batch jobs, set `auto_accept_timeout:` (seconds) to continue automatically when no answer is given.
+
 3. **Check results** in the `results/` directory.
 
 4. **Optional — self-consistent prior completeness** (Budavári & Szalay 2008, Sect. V.3). After a run (with `persist_hypothesis_source_ids: true`, the default), estimate the completeness f per catalog set from the stored hypotheses, without re-running LyRA:
@@ -87,6 +91,7 @@ A same-catalog neighbour well inside the catalog's position error usually means 
 | `lyra_catalog.parquet` | Unified catalog with matches and unmatched sources |
 | `all_hypotheses.parquet` | All evaluated hypotheses for statistical analysis |
 | `execution_log.txt` | Processing details and statistics |
+| `source_local_density.parquet` | Local density ρ_i of every input source. Written when `density_estimator: split`. |
 | `hypothesis_encoded_ids.bin` / `hypothesis_offsets.bin` / `hypothesis_ids_meta.json` | Row-aligned with `all_hypotheses.parquet`: the source IDs each hypothesis contains, for post-hoc conflict-set analysis. Written when `persist_hypothesis_source_ids: true` (default). |
 
 ### Quality Tiers
@@ -199,7 +204,7 @@ odds   = p_pos × B_phot × prior          dimensionless odds ratio
 P(H_i) = odds_i / (1 + Σ odds_j)         proper probability in [0,1]
 ```
 
-This is the Budavári & Szalay (2008) prior P₀ = N*/∏N_i written with densities: the sky area cancels for every n, so neither the HEALPix pixel area nor the search radius enters the odds. Each ρ_i is the density of catalog i (sources / pixel area) in the HEALPix pixel where source i lies; f is the prior completeness (`prior_completeness`, or a per-catalog-set table). The odds (stored as `B_total`) are the **posterior odds** against the null; the output column `density_prior` holds the natural log of ρ*/∏ρ_i. Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
+This is the Budavári & Szalay (2008) prior P₀ = N*/∏N_i written with densities: the sky area cancels for every n, so neither the HEALPix pixel area nor the search radius enters the odds. Each ρ_i is the local density of catalog i around source i (sources / cell area), where the cell is the HEALPix pixel containing the source (`density_estimator: pixel`) or an adaptive sub-pixel of it (`split`); f is the prior completeness (`prior_completeness`, or a per-catalog-set table). The odds (stored as `B_total`) are the **posterior odds** against the null; the output column `density_prior` holds the natural log of ρ*/∏ρ_i. Match acceptance tests the group-independent `match_probability = odds/(1+odds)`, while the group-normalized `posterior_probability = odds_i/(1+Σ odds_j)` ranks competing hypotheses.
 
 See `THEORY_GUIDE.md` for the full derivation, a worked example in two density regimes, and a discussion of where the framework's independence assumption breaks down.
 
@@ -228,4 +233,16 @@ MIT License
 
 ## Citation
 
-If you use LyRA in your research, please cite the underlying methodology papers listed above.
+If you use LyRA in your research, please cite the paper that introduces it, and the underlying methodology papers listed under [Scientific Background](#scientific-background).
+
+```bibtex
+@article{Peca2026AGNDB,
+  author        = {Peca, Alessandro and Cappelluti, Nico and Urry, C. Megan and others},
+  title         = {{AGN-DB}: A Unified Multi-Wavelength Database of Active Galactic Nuclei},
+  journal       = {arXiv e-prints},
+  year          = {2026},
+  eprint        = {2609.04322},
+  archivePrefix = {arXiv},
+  primaryClass  = {astro-ph.GA}
+}
+```

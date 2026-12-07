@@ -1905,9 +1905,10 @@ class MmapPhotometricDistributions:
 
     def __init__(self, bin_path: str, meta_path: str):
         self._file_handle = open(bin_path, 'rb')
+        # Positions-only runs have no distributions, and mmap rejects an empty file
         self._mmap_handle = mmap.mmap(
             self._file_handle.fileno(), 0, prot=mmap.PROT_READ,
-        )
+        ) if os.path.getsize(bin_path) else b''
         with open(meta_path) as f:
             meta = json.load(f)
         self._dtype = np.dtype(meta['dtype'])
