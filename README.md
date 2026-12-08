@@ -1,6 +1,8 @@
 # LyRA v2.1
 
-**Likelihood Ratio for Astronomical catalogs** - A Bayesian framework for probabilistic cross-matching of multi-wavelength astronomical catalogs.
+A Bayesian framework for probabilistic cross-matching of multi-wavelength astronomical catalogs.
+
+LyRA has grown over a few iterations. It started as LYR (Nanni et al. 2020; Peca et al. 2021), which then evolved into [LyRA-2cat](https://github.com/alessandropeca/LyRA-2cat), built to match two catalogs at a time. This repository holds the next step, LyRA v2.1, which matches many catalogs at once. It is the version we used to build AGN-DB v1.0, and to keep things simple we just call it "LyRA" in the paper and in everything related to AGN-DB.
 
 > **If you use LyRA, please cite** Peca et al. (2026), *AGN-DB: A Unified Multi-Wavelength Database of Active Galactic Nuclei*, [arXiv:2609.04322](https://arxiv.org/abs/2609.04322). See [Citation](#citation) for the BibTeX entry.
 
